@@ -406,12 +406,12 @@ creation calls so the world-collective stays balanced.
   Python server doesn't see the worker subprocesses spawned by
   torchrun (those are torchrun's children, not ours), so when
   torchrun gets killed the workers re-parent to PID 1 of the
-  container's pid namespace. If PID 1 is ``sleep infinity`` (the
-  pre-init default of ``docker/run``) it doesn't call ``wait()``
-  and the workers pile up as zombies. ``docker/run`` now passes
-  ``--init`` so Docker's bundled ``tini`` becomes PID 1 and reaps
-  orphans regardless of parentage. Existing containers need
-  recreation to pick this up: ``docker/run --rm && docker/run``.
+  container's pid namespace. If PID 1 is a plain ``sleep infinity``
+  it doesn't call ``wait()`` and the workers pile up as zombies. The
+  containers ``./fgd`` creates run with ``--init``, so Docker's
+  bundled ``tini`` is PID 1 and reaps orphans regardless of
+  parentage. A container created without it needs
+  ``./fgd recreate``.
 
 - **Diagnosing hangs with faulthandler.** ``train_script.py``
   enables Python's ``faulthandler`` at startup and registers

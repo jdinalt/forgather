@@ -1,6 +1,8 @@
 #!/bin/bash
 # Launch / attach to the Forgather development container.
 #
+# Backend for ./fgd (the supported interface — `./fgd help`).
+#
 # The container is long-lived: first invocation creates it detached
 # (PID 1 is `sleep infinity`), subsequent invocations re-attach via
 # `docker exec`. Logging out of an interactive shell does NOT stop
@@ -70,6 +72,12 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # common subcommand dispatch). See docker/_lib.sh for the contract.
 # shellcheck source=_lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/_lib.sh"
+# Direct invocation is deprecated in favour of the ./fgd front-end,
+# which calls this script with FGD_INTERNAL=1.
+if [[ -z "${FGD_INTERNAL:-}" ]]; then
+    echo "[${0##*/}] note: invoking ${BASH_SOURCE[0]#"${REPO_ROOT}/"} directly is deprecated; use ./fgd (see ./fgd help)" >&2
+fi
+
 lib_load_config
 
 IMAGE="${IMAGE:-forgather-dev:${USER:-$(id -un)}}"
@@ -126,7 +134,7 @@ check_uncovered_symlinks() {
             echo "[run]   -> ${repo_real}"
             echo "[run] without a bind-mount covering the target, the container's"
             echo "[run] workdir will fail to resolve. add the target root to EXTRA_MOUNTS:"
-            echo "[run]   EXTRA_MOUNTS=\"-v ${repo_top}:${repo_top}\" docker/run --recreate"
+            echo "[run]   EXTRA_MOUNTS=\"-v ${repo_top}:${repo_top}\" ./fgd recreate"
         } >&2
         exit 2
     fi
@@ -168,7 +176,7 @@ check_uncovered_symlinks() {
             | awk -F'\t' '!shown[$1]++ { printf "[run]   %s   (e.g. %s)\n", $1, $2 }'
         echo "[run] those links will dangle inside the container."
         echo "[run] add the target roots to EXTRA_MOUNTS so paths keep resolving:"
-        echo "[run]   EXTRA_MOUNTS=\"${mounts}\" docker/run --recreate"
+        echo "[run]   EXTRA_MOUNTS=\"${mounts}\" ./fgd recreate"
     } >&2
 }
 
@@ -264,7 +272,7 @@ do_create_container() {
         docker rm -f "${NAME}" > /dev/null 2>&1 || true
         if [[ "${GPUS}" != "none" ]]; then
             echo "[run] hint: if this host has no NVIDIA driver, retry with:" >&2
-            echo "[run]   GPUS=none docker/run" >&2
+            echo "[run]   GPUS=none ./fgd up" >&2
         fi
         exit "${rc}"
     fi
@@ -277,9 +285,15 @@ attach_shell() {
     # No ``-u`` flag: the Dockerfile's final USER directive sets the
     # default exec identity to the baked-in host operator, so docker
     # exec lands at the right user automatically.
-    exec docker exec -it \
+    #
+    # A TTY is allocated only when attached to one, so one-shot
+    # commands also work from scripts and pipes.
+    local tty_args=(-i)
+    if [[ -t 0 && -t 1 ]]; then
+        tty_args=(-it -e "TERM=${TERM:-xterm-256color}")
+    fi
+    exec docker exec "${tty_args[@]}" \
         -w "${REPO_ROOT}" \
-        -e "TERM=${TERM:-xterm-256color}" \
         "${NAME}" \
         "$@"
 }
@@ -293,6 +307,11 @@ if lib_handle_common_subcommand "${1:-}"; then
 fi
 
 case "${1:-}" in
+    --up)
+        # Create or start the container without attaching (./fgd up).
+        lib_ensure_running
+        exit 0
+        ;;
     --recreate)
         # Validate before destructive removal so a bad config doesn't
         # leave the user with no container at all.
@@ -306,7 +325,7 @@ case "${1:-}" in
         attach_shell bash -l "$@"
         ;;
     -h|--help)
-        sed -n '2,52p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+        sed -n '2,54p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
         exit 0
         ;;
     "")

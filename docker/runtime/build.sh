@@ -1,7 +1,9 @@
 #!/bin/bash
 # Build the Forgather runtime (distributable) image.
 #
-# Unlike `docker/build.sh`, this image is generic — there are no
+# Backend for ./fgd --runtime build (the supported interface — `./fgd help`).
+#
+# Unlike `./fgd build`, this image is generic — there are no
 # host-user build args, and the source tree is fetched fresh from
 # git at build time rather than COPY'd from the host. The in-image
 # `forgather` user is fixed at UID/GID 1000, and the runtime
@@ -12,21 +14,21 @@
 # required); the cloned source tree lives at /opt/forgather/repo.
 #
 # Usage:
-#   docker/runtime/build.sh                       # tag: forgather:latest, ref: main
-#   docker/runtime/build.sh my/forgather:1.1.0    # custom tag
-#   FORGATHER_GIT_REF=v1.1.0 docker/runtime/build.sh
+#   ./fgd --runtime build                       # tag: forgather:latest, ref: main
+#   ./fgd --runtime build my/forgather:1.1.0    # custom tag
+#   FORGATHER_GIT_REF=v1.1.0 ./fgd --runtime build
 #                                                 # pin to a release tag
 #   FORGATHER_GIT_URL=https://my.fork.example/forgather.git \
-#       FORGATHER_GIT_REF=feature/foo docker/runtime/build.sh
+#       FORGATHER_GIT_REF=feature/foo ./fgd --runtime build
 #                                                 # build from a fork/branch
-#   docker/runtime/build.sh --cpu                 # CPU-only torch (much smaller image,
+#   ./fgd --runtime build --cpu                 # CPU-only torch (much smaller image,
 #                                                 # no nvidia-* libs; for CI / docs /
 #                                                 # GPU-less hosts)
-#   docker/runtime/build.sh -- --no-cache         # pass extra args to docker build
+#   ./fgd --runtime build -- --no-cache         # pass extra args to docker build
 #
 # TLS seed (optional, for build-once-distribute-everywhere clusters):
 #
-#   TLS_BAKE_FROM_HOST=1 docker/runtime/build.sh
+#   TLS_BAKE_FROM_HOST=1 ./fgd --runtime build
 #                                                 # bake the operator's
 #                                                 # ~/.config/forgather/tls/ into
 #                                                 # the image. Every container
@@ -37,7 +39,7 @@
 #                                                 # to the operator's dev box
 #                                                 # without `tls install` on
 #                                                 # every node.
-#   TLS_BAKE_FROM_DIR=/path/to/tls docker/runtime/build.sh
+#   TLS_BAKE_FROM_DIR=/path/to/tls ./fgd --runtime build
 #                                                 # explicit path; must contain
 #                                                 # at minimum server.crt,
 #                                                 # server.key, ca/ca.crt.
@@ -61,13 +63,19 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
+# Direct invocation is deprecated in favour of the ./fgd front-end,
+# which calls this script with FGD_INTERNAL=1.
+if [[ -z "${FGD_INTERNAL:-}" ]]; then
+    echo "[${0##*/}] note: invoking ${BASH_SOURCE[0]#"${REPO_ROOT}/"} directly is deprecated; use ./fgd (see ./fgd help)" >&2
+fi
+
 # ``--help`` MUST short-circuit before any docker invocation — otherwise
 # it gets consumed as the positional TAG and the resulting ``docker
 # build -t --help ...`` call attempts a real build with a bogus tag.
 for tok in "$@"; do
     case "${tok}" in
         -h|--help)
-            sed -n '2,55p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            sed -n '2,57p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
     esac
@@ -195,7 +203,7 @@ cat <<EOF
 [build.sh] runtime image built: ${TAG}
 
 Try it:
-    docker/runtime/run.sh                 # creates a container, starts forgather server
-    docker/runtime/run.sh --status        # report state
-    docker/runtime/run.sh --shell         # diagnostic shell as the forgather user
+    ./fgd --runtime server                # creates a container, starts forgather server, prints its URL
+    ./fgd --runtime status                # report state
+    ./fgd --runtime shell                 # diagnostic shell as the forgather user
 EOF

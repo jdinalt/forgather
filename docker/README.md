@@ -1,8 +1,13 @@
 # Forgather Docker images
 
+Use `./fgd` at the repo root to build and run both images
+(`./fgd build`, `./fgd server`, `./fgd shell`, ...; `./fgd help`).
+The scripts in this directory are its backends; invoked directly they
+still work but print a deprecation note.
+
 The full reference for both the dev image and the runtime
 (distributable) image — including the CLI listing for every
-`build` / `run` flag and env var, multi-node operation,
+`./fgd` command, flag and env var, multi-node operation,
 troubleshooting, and the design rationale for the PUID/PGID
 remap and immutable-by-design contract — lives in the docs site:
 

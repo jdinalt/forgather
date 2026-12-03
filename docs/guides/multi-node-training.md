@@ -143,7 +143,7 @@ Otherwise, when torchrun gets killed, its worker subprocesses
 re-parent to PID 1, never get reaped, and pile up as zombies inside
 the container.
 
-The bundled `docker/run` passes `--init` for exactly this
+The dev container created by `./fgd` runs with `--init` for exactly this
 reason — Docker's `tini` becomes PID 1 and reaps orphans regardless
 of parentage. If you bring your own container, make sure either you
 add `--init` to the `docker run` invocation, or run a tini/dumb-init
@@ -153,8 +153,7 @@ To pick up the `--init` change on an existing forgather-dev
 container:
 
 ```bash
-docker/run --rm
-docker/run
+./fgd recreate
 ```
 
 That recreates the container; existing zombies vanish with the old
@@ -188,12 +187,12 @@ Three reasonable ways to get the server running on every node:
 run `forgather server` from each. Right when you're iterating on
 Forgather itself or already have host venvs everywhere.
 
-**2. Dev image (`docker/run`)** — long-lived dev container with
+**2. Dev image (`./fgd`)** — long-lived dev container with
 the host source bind-mounted. Fine for testing on your own
 machine; awkward to deploy to N nodes because each needs a host
 clone.
 
-**3. Runtime image (`docker/runtime/run.sh`)** — pre-built,
+**3. Runtime image (`./fgd --runtime`)** — pre-built,
 self-contained image baked from one commit. **The supported way
 to deploy a Forgather cluster**: build once, push or
 `docker save`/`load`, run identical copies on N nodes. The
@@ -202,9 +201,9 @@ runtime image's `--cluster` plumbing is first-class — see
 surface. Quick start:
 
 ```bash
-NETWORK=host CLUSTER=lab docker/runtime/run.sh
+NETWORK=host CLUSTER=lab ./fgd --runtime server
 # Or for testing on a trusted LAN with no token gate:
-NETWORK=host CLUSTER=lab NO_AUTH=1 docker/runtime/run.sh
+NETWORK=host CLUSTER=lab NO_AUTH=1 ./fgd --runtime server
 ```
 
 `NETWORK=host` is **required** for multi-node — mDNS multicast
@@ -257,7 +256,7 @@ forgather server -H 0.0.0.0 --cluster lab \
 addresses you want advertised.
 
 You can also use `--network host` on the docker run command (the
-default in `docker/run`) so the container shares the host's
+default for the dev container `./fgd` creates) so the container shares the host's
 network stack and address advertisement Just Works.
 
 ### Optional: network probe

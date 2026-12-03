@@ -597,7 +597,7 @@ ssh <forgather-host> 'forgather tls export-ca -o /tmp/forgather-ca.crt'
 scp <forgather-host>:/tmp/forgather-ca.crt .
 ```
 
-For containerized servers (`docker/runtime/run.sh`), the same cert
+For containerized servers (`./fgd --runtime server`), the same cert
 lives inside the state volume:
 
 ```bash
@@ -732,7 +732,7 @@ every container that gets pulled from it already shares trust.
 
 ```bash
 # On the dev workstation where you've already run `forgather tls init`:
-TLS_BAKE_FROM_HOST=1 docker/runtime/build.sh forgather:cluster
+TLS_BAKE_FROM_HOST=1 ./fgd --runtime build forgather:cluster
 
 # Distribute to peers (private registry):
 docker tag forgather:cluster myregistry.lan/forgather:cluster
@@ -742,7 +742,7 @@ docker push myregistry.lan/forgather:cluster
 docker save forgather:cluster | ssh peer.lan 'docker load'
 
 # On each peer:
-IMAGE=forgather:cluster docker/runtime/run.sh --recreate
+IMAGE=forgather:cluster ./fgd --runtime recreate
 ```
 
 Every peer container, on first start, copies the baked seed into its
@@ -763,7 +763,7 @@ Alternative bake sources:
 ```bash
 # Explicit path (e.g. CI workspace with a CA built specifically
 # for this build):
-TLS_BAKE_FROM_DIR=/path/to/tls-state docker/runtime/build.sh
+TLS_BAKE_FROM_DIR=/path/to/tls-state ./fgd --runtime build
 
 # Multi-build coordination: mint a CA once, bake the *same* CA into
 # multiple images (so independently-built images can still talk to
@@ -786,7 +786,7 @@ Three runtime-only patterns (no bake), in order of complexity:
 **1. Single-machine HTTPS bring-up (recommended for first-time users):**
 
 ```bash
-TLS_INIT=1 docker/runtime/run.sh --recreate
+TLS_INIT=1 ./fgd --runtime recreate
 ```
 
 `TLS_INIT=1` makes the container run `forgather tls init` on first
@@ -811,7 +811,7 @@ bind-mount your host config dir into the container so both share
 the same CA + cert:
 
 ```bash
-STATE_VOLUME=$HOME/.config/forgather docker/runtime/run.sh --recreate
+STATE_VOLUME=$HOME/.config/forgather ./fgd --runtime recreate
 ```
 
 The container sees the host's TLS state and serves HTTPS off the
@@ -845,7 +845,7 @@ forgather tls install --cert /tmp/peer-tls/server.crt \
 # Launch the container reusing that state.
 CLUSTER=mycluster NETWORK=host \
     STATE_VOLUME=$HOME/forgather-state \
-    docker/runtime/run.sh --recreate
+    ./fgd --runtime recreate
 ```
 
 > **`NO_AUTH=1` is independent of TLS.** Set both for the smoke-test

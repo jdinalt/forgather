@@ -48,6 +48,20 @@ clusters, troubleshooting).
 
 ## 2. Start the server and connect
 
+With the Docker install, from the repo root on the host:
+
+```bash
+./fgd server
+```
+
+This starts the container if needed, runs the server inside it in the
+background, and prints a one-shot login URL
+(`http://127.0.0.1:8765/?token=…`). `./fgd logs -f` follows the
+server's log; `./fgd server stop` stops it.
+
+With a host install (or from a shell inside the container,
+`./fgd shell`), run the server directly:
+
 ```bash
 forgather server
 ```
