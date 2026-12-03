@@ -238,6 +238,21 @@ def _is_public(name: str, member: Any) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _param_kind(p: Any) -> str:
+    """Return the griffe ParameterKind as its member name
+    (``positional_only``, ``var_keyword``, ...).
+
+    Use the enum's ``.name``: ``str(kind)`` yields the member *value*
+    (``"positional-only"``) on griffe releases whose ParameterKind
+    mixes in ``str``.
+    """
+    kind = p.kind
+    name = getattr(kind, "name", None)
+    if name is not None:
+        return name
+    return str(kind).rsplit(".", 1)[-1]
+
+
 def _signature(func: Any, *, owner_name: str, is_init: bool) -> str:
     parts: list[str] = []
     saw_pos_only = False
@@ -246,7 +261,7 @@ def _signature(func: Any, *, owner_name: str, is_init: bool) -> str:
     for p in func.parameters:
         if p.name == "self":
             continue
-        kind = str(p.kind).rsplit(".", 1)[-1]
+        kind = _param_kind(p)
 
         # Close the positional-only run *before* appending the first
         # non-positional-only param so the slash lands in the right
@@ -272,7 +287,7 @@ def _signature(func: Any, *, owner_name: str, is_init: bool) -> str:
 
 
 def _render_param(p: Any) -> str:
-    kind = str(p.kind).rsplit(".", 1)[-1]
+    kind = _param_kind(p)
     prefix = ""
     if kind == "var_positional":
         prefix = "*"
