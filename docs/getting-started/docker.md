@@ -91,7 +91,7 @@ runtime image the default; `--dev-image` then selects the dev image.
 | `server restart [-- SERVER_ARGS...]` | Stop, then start the server (e.g. to pick up code changes). | Stop and start the container. |
 | `server status` | Is the server running? | Container state. |
 | `url` | Print the logged-in URL of the running server. | Same. |
-| `logs [-f]` | Show (`-f`: follow) the server log, `~/.local/state/forgather/fgd-server-<container>.log`. | `docker logs -f` — server and entrypoint output. |
+| `logs [-f]` | Show (`-f`: follow) the server log, `~/.local/state/forgather/fgd-server-<container>.log` (owner-only: it contains the login URL). | `docker logs -f` — server and entrypoint output. |
 | `shell` | Interactive `bash -l` at the repo path. | Diagnostic `bash -l` as the in-image `forgather` user. |
 | `exec CMD [ARGS...]` | Run a command in the container (a TTY is allocated only when attached to one, so it also works in scripts). | Same, as the `forgather` user. |
 | `up` | Create or start the container without starting a server or a shell. | Create or start the container. |
@@ -247,8 +247,8 @@ the command line wins over it.
 | `--gpus SPEC` | `GPUS` | `all` | `all`, `none` (no GPU access; required on hosts without an NVIDIA driver), or a device list such as `0,1`. In `docker.env`, a device list needs the quoting `docker --gpus` expects: `'"device=0,1"'`. |
 | `--network MODE` | `NETWORK` | `host` | `host` or `bridge`. Host networking is Linux-only and the most ergonomic; bridge publishes the service ports (8765, 8137, 6006, 8000) explicitly. |
 | `--bind ADDR` | `HOST_BIND` | `127.0.0.1` | Bridge mode only — host address the ports are published on. `0.0.0.0` exposes them on the LAN. |
-| `--port [ADDR:]HOST:CTR` | `EXTRA_PORTS` (raw `-p` args) | _none_ | Bridge mode only — publish an extra port, e.g. `--port 5173:5173` for a Vite dev server. Repeatable. `ADDR` defaults to the `--bind` address. Ignored, with a warning, under host networking. |
-| `--mount SRC[:DST]` | `EXTRA_MOUNTS` (raw `-v` args) | _none_ | Bind-mount a host path (`DST` defaults to `SRC`), e.g. `--mount /scratch`. Repeatable; adds to the `docker.env` mounts. |
+| `--port [ADDR:]HOST:CTR` or `--port PORT` | `EXTRA_PORTS` (raw `-p` args) | _none_ | Bridge mode only — publish an extra port, e.g. `--port 5173` for a Vite dev server (`PORT` alone publishes the same number on both sides). Repeatable. `ADDR` defaults to the `--bind` address. Ignored, with a warning, under host networking. |
+| `--mount SRC[:DST]` | `EXTRA_MOUNTS` (raw `-v` args) | _none_ | Bind-mount a host path, e.g. `--mount /scratch`. A relative `SRC` is resolved against the current directory; `DST` (absolute) defaults to `SRC`. Repeatable; adds to the `docker.env` mounts. Paths can't contain whitespace. |
 
 **Examples**
 
@@ -338,8 +338,8 @@ column names the matching [persistent override](#persistent-overrides)):
 | `--gpus SPEC` | `GPUS` | `all` | `all`, `none`, or a device list such as `0,1`. |
 | `--hf-cache [PATH]` | `HF_CACHE_HOST` | _off_ | Bind-mount a host HuggingFace cache (default `~/.cache/huggingface`) at `/home/forgather/.cache/huggingface`, creating it if needed — to share downloads with a host-side install. |
 | `--state-volume VOL` | `STATE_VOLUME` | `forgather-state` (named volume) | Mounted at `/home/forgather/.config/forgather` for auth-token / queue / GPU policy. A host path bind-mounts it (e.g. to share state with the dev image); `''` means none — ephemeral state, and the token rotates on every recreate. |
-| `--mount SRC[:DST]` | `EXTRA_MOUNTS` | _none_ | Bind-mount a host path. Repeatable. |
-| `--port [ADDR:]HOST:CTR` | `EXTRA_PORTS` | _none_ | Bridge only — publish an extra port (e.g. `--port 6006:6006` for tensorboard). Repeatable. |
+| `--mount SRC[:DST]` | `EXTRA_MOUNTS` | _none_ | Bind-mount a host path, as for the dev image. Repeatable. |
+| `--port [ADDR:]HOST:CTR` or `--port PORT` | `EXTRA_PORTS` | _none_ | Bridge only — publish an extra port (e.g. `--port 6006` for tensorboard). Repeatable. |
 | `--cluster NAME` | `CLUSTER` | _unset_ | Start the server with `--cluster NAME`. **Use with `--network host`** — bridge networking breaks mDNS discovery; a warning is printed otherwise. |
 | `--cluster-address IP` | `CLUSTER_ADDRESS` | _unset_ | With `--cluster`: the address advertised to peers over mDNS, overriding the auto-detected interface IP. Useful behind NAT or with multiple network interfaces. |
 | `--no-auth` | `NO_AUTH=1` | _off_ | Start the server with `--no-auth` (no bearer-token gate). **Trusted-LAN only** — any host on the network can hit the API. Used by the multi-node smoke test to avoid token-fetching across N containers. |

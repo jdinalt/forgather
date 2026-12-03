@@ -49,11 +49,11 @@
 #   --network MODE      host (dev default) or bridge (runtime default).
 #   --bind ADDR         Bridge mode: host address to publish ports on
 #                       (default 127.0.0.1).
-#   --port [ADDR:]HOST:CTR
+#   --port [ADDR:]HOST:CTR | PORT
 #                       Bridge mode: publish an extra port (repeatable;
 #                       ADDR defaults to the --bind address).
-#   --mount SRC[:DST]   Bind-mount a host path (repeatable; DST defaults
-#                       to SRC).
+#   --mount SRC[:DST]   Bind-mount a host path (repeatable; a relative SRC
+#                       is resolved; DST defaults to SRC).
 #   Runtime image only:
 #   --server-port N     Host port for the server (bridge mode; default 8765).
 #   --cluster NAME      Cluster name (use with --network host).
@@ -153,31 +153,48 @@ CMD="${1:-help}"
 # exists" warning.
 CREATE_OPTS=()
 REST=()
+STOPPED_AT_SEP=0
+
+# Absolute form of a host path (docker needs absolute bind-mount paths).
+abs_path() {
+    realpath -m -- "$1"
+}
+
+# Mount and port values travel to the backends as space-separated
+# docker arguments, so they can't contain whitespace or glob characters.
+check_word() {
+    [[ "$2" != *[[:space:]*?\[]* ]] || die "$1 value can't contain spaces or glob characters: '$2'"
+}
+
 parse_create_opts() {
-    local opt val spec
+    local opt val spec src dst has_val
     local port_specs=()
+    STOPPED_AT_SEP=0
     while [[ $# -gt 0 ]]; do
         opt="$1"
         val=""
+        has_val=0
         case "${opt}" in
-            --*=*) val="${opt#*=}"; opt="${opt%%=*}" ;;
+            --*=*) val="${opt#*=}"; opt="${opt%%=*}"; has_val=1 ;;
         esac
-        # Options whose value is optional take the next word only when
-        # it doesn't look like an option.
         case "${opt}" in
             --image | --gpus | --network | --bind | --port | --mount | \
                 --server-port | --cluster | --cluster-address | --state-volume)
-                if [[ "$1" != *=* ]]; then
-                    [[ $# -ge 2 ]] || die "${opt} needs a value"
+                if [[ "${has_val}" == 0 ]]; then
+                    [[ $# -ge 2 && "$2" != --* ]] || die "${opt} needs a value"
                     val="$2"
                     shift
                 fi
                 ;;
             --hf-cache | --dev)
-                if [[ "$1" != *=* && $# -ge 2 && "$2" != -* ]]; then
+                # Optional value: the next word only when it isn't an option.
+                if [[ "${has_val}" == 0 && $# -ge 2 && "$2" != -* ]]; then
                     val="$2"
                     shift
                 fi
+                ;;
+            --no-auth | --tls-init)
+                [[ "${has_val}" == 0 ]] || die "${opt} takes no value"
                 ;;
         esac
         case "${opt}" in
@@ -195,10 +212,20 @@ parse_create_opts() {
                 NETWORK="${val}"
                 ;;
             --bind) HOST_BIND="${val}" ;;
-            --port) port_specs+=("${val}") ;;
+            --port)
+                check_word --port "${val}"
+                port_specs+=("${val}")
+                ;;
             --mount)
-                [[ "${val}" == *:* ]] || val="${val}:${val}"
-                EXTRA_MOUNTS="${EXTRA_MOUNTS:+${EXTRA_MOUNTS} }-v ${val}"
+                check_word --mount "${val}"
+                src="$(abs_path "${val%%:*}")"
+                dst="${src}"
+                if [[ "${val}" == *:* ]]; then
+                    dst="${val#*:}"
+                    [[ "${dst}" == /* ]] || die "--mount destination must be an absolute path: '${dst}'"
+                fi
+                check_word --mount "${src}"
+                EXTRA_MOUNTS="${EXTRA_MOUNTS:+${EXTRA_MOUNTS} }-v ${src}:${dst}"
                 ;;
             --server-port | --cluster | --cluster-address | --no-auth | \
                 --tls-init | --state-volume | --hf-cache | --dev)
@@ -210,13 +237,18 @@ parse_create_opts() {
                     --cluster-address) CLUSTER_ADDRESS="${val}" ;;
                     --no-auth) NO_AUTH=1 ;;
                     --tls-init) TLS_INIT=1 ;;
-                    --state-volume) STATE_VOLUME="${val}" ;;
-                    --hf-cache) HF_CACHE_HOST="${val:-${HOME}/.cache/huggingface}" ;;
-                    --dev) DEV="${val:-1}" ;;
+                    --state-volume)
+                        # A path (anything with a slash) is a bind mount;
+                        # a bare word names a docker volume.
+                        if [[ "${val}" == */* ]]; then val="$(abs_path "${val}")"; fi
+                        STATE_VOLUME="${val}"
+                        ;;
+                    --hf-cache) HF_CACHE_HOST="$(abs_path "${val:-${HOME}/.cache/huggingface}")" ;;
+                    --dev) DEV="${val:+$(abs_path "${val}")}"; DEV="${DEV:-1}" ;;
                 esac
                 ;;
             -h | --help) usage; exit 0 ;;
-            --) shift; break ;;
+            --) shift; STOPPED_AT_SEP=1; break ;;
             -*) die "unknown option: $1 (see ./fgd help)" ;;
             *) break ;;
         esac
@@ -226,7 +258,10 @@ parse_create_opts() {
     REST=("$@")
     # A port without an address is published on --bind (default
     # loopback), like the server's own ports, not on every interface.
-    for spec in "${port_specs[@]}"; do
+    for spec in ${port_specs[@]+"${port_specs[@]}"}; do
+        # A bare port publishes the same port number.
+        [[ "${spec}" =~ ^[0-9]+(/(tcp|udp))?$ ]] && spec="${spec%%/*}:${spec}"
+        [[ "${spec}" == *:* ]] || die "--port expects [ADDR:]HOST:CONTAINER or PORT, got '${spec}'"
         [[ "${spec}" == *:*:* ]] || spec="${HOST_BIND:-127.0.0.1}:${spec}"
         EXTRA_PORTS="${EXTRA_PORTS:+${EXTRA_PORTS} }-p ${spec}"
     done
@@ -252,19 +287,34 @@ SERVER_ADDR_FILE="${STATE_DIR}/fgd-server-${NAME}.addr"
 CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/forgather"
 TOKEN_FILE="${CONFIG_DIR}/server/auth_token"
 
+# Where forgather keeps its config and TLS state, when overridden on the
+# host: passed to the container so both sides read the same files.
+EXEC_ENV=()
+for v in XDG_CONFIG_HOME FORGATHER_TLS_DIR; do
+    if [[ -n "${!v:-}" ]]; then EXEC_ENV+=(-e "${v}=${!v}"); fi
+done
+
+container_started_at() {
+    docker inspect -f '{{.State.StartedAt}}' "${NAME}" 2> /dev/null
+}
+
 dev_server_pid() {
     # Print the server's PID if the process from the pidfile is alive in
     # the container and is a forgather server; fail otherwise.
     [[ -f "${SERVER_PID}" ]] || return 1
     [[ "$(lib_container_state)" == running ]] || return 1
-    local pid
-    pid="$(cat "${SERVER_PID}" 2>/dev/null)" || return 1
+    local pid started
+    read -r pid started < "${SERVER_PID}" 2> /dev/null || return 1
     [[ "${pid}" =~ ^[0-9]+$ ]] || return 1
+    # PIDs restart when the container does; a pidfile from an earlier
+    # run of the container names some other process.
+    [[ -n "${started}" && "${started}" == "$(container_started_at)" ]] || return 1
     # `forgather server` execs tools/forgather_server/server.py; match
-    # either form.
+    # either form. The bracketed spellings keep the pattern from
+    # matching this probe's own command line.
     docker exec "${NAME}" sh -c \
-        "tr '\\0' ' ' < /proc/${pid}/cmdline 2>/dev/null | grep -qE 'forgather server|forgather_server/server\\.py'" \
-        2> /dev/null || return 1
+        'tr "\\0" " " < "/proc/$1/cmdline" 2> /dev/null | grep -qE "forgather[ ]server|forgather_server/server[.]py"' \
+        sh "${pid}" 2> /dev/null || return 1
     echo "${pid}"
 }
 
@@ -405,7 +455,7 @@ dev_server_start() {
     fi
     wait_for_install
     local host port host_set
-    read -r host port host_set < <(server_bind "${args[@]}") \
+    read -r host port host_set < <(server_bind ${args[@]+"${args[@]}"}) \
         || die "could not read the server config in ${NAME}"
     local base url
     base="$(url_host "${host}"):${port}"
@@ -424,19 +474,22 @@ dev_server_start() {
     local netmode
     netmode="$(docker inspect -f '{{.HostConfig.NetworkMode}}' "${NAME}")"
     if [[ "${netmode}" != host && "${host_set}" == 0 ]]; then
-        args=(-H 0.0.0.0 "${args[@]}")
+        args=(-H 0.0.0.0 ${args[@]+"${args[@]}"})
     fi
 
-    mkdir -p "${STATE_DIR}"
+    # The log carries the login URL (token included): owner-only.
+    (umask 077 && mkdir -p "${STATE_DIR}" && touch "${SERVER_LOG}")
+    chmod 600 "${SERVER_LOG}"
     echo "${base}" > "${SERVER_ADDR_FILE}"
     {
         echo
-        echo "===== $(date -Is) fgd server start: forgather server ${args[*]}"
+        echo "===== $(date -Is) fgd server start: forgather server ${args[*]:-}"
     } >> "${SERVER_LOG}"
-    # `exec` keeps the recorded PID the server's own.
-    docker exec -d -w "${REPO_ROOT}" "${NAME}" bash -lc \
-        'echo $$ > "$1"; shift; log="$1"; shift; exec forgather server "$@" >> "$log" 2>&1' \
-        fgd "${SERVER_PID}" "${SERVER_LOG}" "${args[@]}"
+    # The pidfile records the PID with the container's start time (see
+    # dev_server_pid). `exec` keeps the PID the server's own.
+    docker exec -d -w "${REPO_ROOT}" ${EXEC_ENV[@]+"${EXEC_ENV[@]}"} "${NAME}" bash -lc \
+        'echo "$$ $2" > "$1"; shift 2; log="$1"; shift; exec forgather server "$@" >> "$log" 2>&1' \
+        fgd "${SERVER_PID}" "$(container_started_at)" "${SERVER_LOG}" ${args[@]+"${args[@]}"}
 
     echo "[fgd] starting forgather server in ${NAME} (log: ${SERVER_LOG})" >&2
     local i
@@ -498,11 +551,9 @@ parse_server_args() {
             start | stop | restart | status) ACTION="$1"; shift ;;
         esac
     fi
-    local had_sep=0 a
-    for a in "$@"; do [[ "${a}" == "--" ]] && had_sep=1; done
     parse_create_opts "$@"
-    SERVER_ARGS=("${REST[@]}")
-    if [[ ${#SERVER_ARGS[@]} -gt 0 && "${had_sep}" == 0 ]]; then
+    SERVER_ARGS=(${REST[@]+"${REST[@]}"})
+    if [[ ${#SERVER_ARGS[@]} -gt 0 && "${STOPPED_AT_SEP}" == 0 ]]; then
         die "unexpected argument: ${SERVER_ARGS[0]} (pass forgather server arguments after --)"
     fi
 }
@@ -531,9 +582,10 @@ case "${CMD}" in
     recreate)
         parse_create_opts "$@"
         [[ ${#REST[@]} -eq 0 ]] || die "unexpected argument: ${REST[0]}"
-        "${RUN}" --rm
-        if [[ "${FLAVOR}" == runtime ]]; then exec "${RUN}"; fi
-        exec "${RUN}" --up
+        # The backends validate the new settings before removing the
+        # old container.
+        if [[ "${FLAVOR}" == runtime ]]; then exec "${RUN}" --recreate; fi
+        exec "${RUN}" --recreate --no-attach
         ;;
     status)
         "${RUN}" --status
@@ -557,16 +609,22 @@ case "${CMD}" in
             [[ ${#SERVER_ARGS[@]} -eq 0 ]] \
                 || die "the runtime image's server is configured with container options (--cluster, --no-auth, ...), set when the container is created; see ./fgd help"
             case "${ACTION}" in
-                start) "${RUN}"; exec "${RUN}" --url ;;
+                start)
+                    # Creating the container prints the URL banner;
+                    # starting an existing one doesn't.
+                    if [[ "$(lib_container_state)" == absent ]]; then exec "${RUN}"; fi
+                    "${RUN}"
+                    exec "${RUN}" --url
+                    ;;
                 stop) exec "${RUN}" --stop ;;
                 restart) "${RUN}" --stop; "${RUN}"; exec "${RUN}" --url ;;
                 status) exec "${RUN}" --status ;;
             esac
         fi
         case "${ACTION}" in
-            start) dev_server_start "${SERVER_ARGS[@]}" ;;
+            start) dev_server_start ${SERVER_ARGS[@]+"${SERVER_ARGS[@]}"} ;;
             stop) dev_server_stop ;;
-            restart) dev_server_stop; dev_server_start "${SERVER_ARGS[@]}" ;;
+            restart) dev_server_stop; dev_server_start ${SERVER_ARGS[@]+"${SERVER_ARGS[@]}"} ;;
             status) dev_server_status ;;
         esac
         ;;
@@ -585,9 +643,9 @@ case "${CMD}" in
             tls_args=(--hostname "$(hostname)")
         fi
         if [[ "${FLAVOR}" == runtime ]]; then
-            "${RUN}" --exec forgather tls init "${tls_args[@]}" "$@"
+            "${RUN}" --exec forgather tls init ${tls_args[@]+"${tls_args[@]}"} "$@"
         else
-            docker exec "${NAME}" forgather tls init "${tls_args[@]}" "$@"
+            docker exec ${EXEC_ENV[@]+"${EXEC_ENV[@]}"} "${NAME}" forgather tls init ${tls_args[@]+"${tls_args[@]}"} "$@"
         fi
         echo
         if [[ "${FLAVOR}" == runtime ]]; then

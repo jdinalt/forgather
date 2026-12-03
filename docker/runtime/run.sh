@@ -519,8 +519,8 @@ EOF
 }
 
 # ---------- pre-parse: --dev [PATH] -------------------------------
-# Recognized anywhere in the argv (typical positions: before
-# `--recreate` or alone). Sets DEV; the rest of the dispatch logic
+# Recognized anywhere in the argv up to `--exec`, whose arguments are
+# the command to run (typical positions: before `--recreate` or alone). Sets DEV; the rest of the dispatch logic
 # operates on the unchanged subcommand position (--recreate, --shell,
 # etc.). DEV may also have come from the env or the docker.env config
 # file — the flag just provides a CLI shortcut.
@@ -535,6 +535,10 @@ while [[ $# -gt 0 ]]; do
             else
                 DEV=1
             fi
+            ;;
+        --exec)
+            PARSED_ARGS+=("$@")
+            break
             ;;
         *)
             PARSED_ARGS+=("$1")

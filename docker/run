@@ -292,6 +292,12 @@ attach_shell() {
     if [[ -t 0 && -t 1 ]]; then
         tty_args=(-it -e "TERM=${TERM:-xterm-256color}")
     fi
+    # Host-side overrides of forgather's config / TLS locations, so the
+    # container reads the same files.
+    local v
+    for v in XDG_CONFIG_HOME FORGATHER_TLS_DIR; do
+        if [[ -n "${!v:-}" ]]; then tty_args+=(-e "${v}=${!v}"); fi
+    done
     exec docker exec "${tty_args[@]}" \
         -w "${REPO_ROOT}" \
         "${NAME}" \
@@ -322,6 +328,8 @@ case "${1:-}" in
         fi
         do_create_container
         shift
+        # ./fgd recreate: leave the new container running, no shell.
+        if [[ "${1:-}" == --no-attach ]]; then exit 0; fi
         attach_shell bash -l "$@"
         ;;
     -h|--help)
