@@ -142,7 +142,7 @@ lm_head spectral norm explosion over long runs. Install from source, at the
 same commit (25.9.3) the Docker images use:
 
 ```bash
-pip install "cut-cross-entropy @ git+https://github.com/apple/ml-cross-entropy.git@b7a02791"
+pip install "cut-cross-entropy @ git+https://github.com/apple/ml-cross-entropy.git@b7a02791b234e187b524fb1dba6a812d521b203a"
 ```
 
 Verify the installation:

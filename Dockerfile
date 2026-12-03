@@ -256,7 +256,7 @@ RUN --mount=type=cache,target=/root/.cache/uv,uid=${USER_UID},gid=${USER_GID},sh
 RUN --mount=type=cache,target=/root/.cache/uv,uid=${USER_UID},gid=${USER_GID},sharing=locked \
     export UV_CACHE_DIR=/root/.cache/uv \
     && uv pip install --python ${VENV_DIR}/bin/python \
-        "cut-cross-entropy @ git+https://github.com/apple/ml-cross-entropy.git@b7a02791"
+        "cut-cross-entropy @ git+https://github.com/apple/ml-cross-entropy.git@b7a02791b234e187b524fb1dba6a812d521b203a"
 
 # mslk: torchao's int4 kernels (Int4Tensor / int4-weight-only quantization
 # raise "Requires mslk >= 1.0.0" without it). CUDA variant only; wheels are
