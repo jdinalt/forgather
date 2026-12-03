@@ -248,29 +248,15 @@ RUN --mount=type=cache,target=/root/.cache/uv,uid=${USER_UID},gid=${USER_GID},sh
     && rm -rf /tmp/src
 
 # Recommended: cut-cross-entropy from source for bf16/fp16 numerical
-# stability (see docs/getting-started). The pip release lacks the
-# accum_e_fp32 / accum_c_fp32 features Forgather relies on. Replaces
-# the cut-cross-entropy 25.1.1 wheel installed via pyproject.toml
-# above.
+# stability (see docs/getting-started). The PyPI release (25.1.1) lacks
+# the accum_e_fp32 / accum_c_fp32 features Forgather relies on.
+# Replaces the 25.1.1 wheel installed via pyproject.toml above.
+# Pinned to the 25.9.3 version-bump commit so upstream pushes can't
+# change the build; bump deliberately.
 RUN --mount=type=cache,target=/root/.cache/uv,uid=${USER_UID},gid=${USER_GID},sharing=locked \
     export UV_CACHE_DIR=/root/.cache/uv \
     && uv pip install --python ${VENV_DIR}/bin/python \
-        "cut-cross-entropy @ git+https://github.com/apple/ml-cross-entropy.git"
-
-# TensorBoard <= 2.20.0 imports `pkg_resources` at module load,
-# but setuptools 82 (Feb 2026) removed pkg_resources entirely.
-# Result: `tensorboard --bind_all` exits with
-# `ModuleNotFoundError: No module named 'pkg_resources'`.
-#
-# Upstream fixed this on master (tensorflow/tensorboard@29f809f4)
-# by switching to `importlib.metadata` + `packaging`, but no
-# tensorboard release contains the fix yet. Backport the patch
-# in-place against the installed package — the patch script is
-# idempotent and fails loudly if the pre-patch text has moved
-# (i.e. tensorboard was upgraded to a release containing the
-# fix, in which case drop both this RUN and the patch script).
-RUN --mount=type=bind,source=docker/patches/fix_tensorboard_pkg_resources.py,target=/tmp/fix_tb.py \
-    ${VENV_DIR}/bin/python /tmp/fix_tb.py
+        "cut-cross-entropy @ git+https://github.com/apple/ml-cross-entropy.git@b7a02791"
 
 # Switch back to root for the system-wide /etc/profile.d edits and
 # the entrypoint COPY into /usr/local/bin.

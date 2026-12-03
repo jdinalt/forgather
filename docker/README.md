@@ -21,7 +21,6 @@ so you can browse it without cloning the repo.
 | `_lib.sh` | Shared shell library used by both run-scripts (`run` and `runtime/run.sh`) |
 | `runtime/build.sh` | Build the runtime image (`Dockerfile.runtime`) |
 | `runtime/run.sh` | Launch / manage the runtime container |
-| `patches/` | Backport patches applied at image-build time |
 
 The Dockerfiles themselves are at the repo root: `Dockerfile`
 (dev) and `Dockerfile.runtime` (runtime).

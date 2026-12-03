@@ -927,15 +927,6 @@ on every node and recreate. Also check
 for the full troubleshooting cookbook including faulthandler / SIGUSR1
 live-stack-dump.
 
-**Tensorboard fails on first start in a fresh image.**
-The image build applies a backport patch to fix
-TensorBoard ≤2.20's reliance on `pkg_resources` (removed by
-setuptools 82). The patch is at
-`docker/patches/fix_tensorboard_pkg_resources.py` and fails the
-build loudly if it's no longer needed (i.e. the installed
-tensorboard version contains the upstream fix); when that happens,
-remove the patch invocation from both Dockerfiles.
-
 ---
 
 ## Consolidation

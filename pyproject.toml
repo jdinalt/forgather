@@ -25,7 +25,9 @@ dependencies = [
     "numpy ~= 1.26",
     "platformdirs ~= 3.10",
     "PyYAML ~= 6.0",
-    "tensorboard ~= 2.16",
+    # >= 2.21: earlier releases import pkg_resources, which setuptools 82
+    # removed.
+    "tensorboard >= 2.21",
     "tokenizers ~= 0.22",
     "torch ~= 2.10.0",
     "torchvision ~= 0.24",

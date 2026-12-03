@@ -138,36 +138,12 @@ still downloading.
 The pip-installable version of `cut-cross-entropy` (25.1.1) is missing features
 needed for numerical stability during bf16/fp16 training (`accum_e_fp32`,
 `accum_c_fp32`). Forgather will fall back gracefully, but training may exhibit
-lm_head spectral norm explosion over long runs. Install the latest version from
-source:
+lm_head spectral norm explosion over long runs. Install from source, at the
+same commit (25.9.3) the Docker images use:
 
 ```bash
-pip install "cut-cross-entropy @ git+https://github.com/apple/ml-cross-entropy.git"
+pip install "cut-cross-entropy @ git+https://github.com/apple/ml-cross-entropy.git@b7a02791"
 ```
-
-**Heads-up: TensorBoard + setuptools 82 incompatibility.** TensorBoard
-≤ 2.20.0 (the latest release as of writing) imports `pkg_resources`
-at module load, but setuptools 82 (Feb 2026) removed `pkg_resources`
-entirely. If your environment ends up with setuptools ≥ 82 you'll
-hit `ModuleNotFoundError: No module named 'pkg_resources'` the first
-time you run `tensorboard` or `forgather tb`. The fix is on
-TensorBoard master ([PR #7057](https://github.com/tensorflow/tensorboard/pull/7057),
-March 2026) but not in any release yet. Two workarounds:
-
-```bash
-# Option 1 — pin setuptools below 82 (most common):
-pip install "setuptools<82"
-
-# Option 2 — backport the upstream fix in-place against your installed
-# tensorboard. The Docker image takes this path; the patch script is
-# idempotent, fails loudly if the pre-patch text has moved, and is
-# safe to remove once tensorboard ships a fixed release. From the
-# Forgather repo:
-python docker/patches/fix_tensorboard_pkg_resources.py
-```
-
-Drop either workaround once Forgather pins a TensorBoard release
-that contains the upstream fix.
 
 Verify the installation:
 
