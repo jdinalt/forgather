@@ -533,28 +533,31 @@ class TestMakeShardDictionaries(unittest.TestCase):
         out shuffled. That ordering scramble was the upstream cause
         of the DiLoCoServer optimizer-state corruption fixed by #45.
 
-        Use the real-life key names from the live model where the
-        crash was first observed. With these strings,
-        ``set(...).__iter__`` returns ``attention.query_linear``
-        between ``input_encoder.embedding`` and ``feedforward.up_proj``
-        — the exact reorder pattern in the safetensors index that
-        caused the 2026-05-26 bringup crash.
+        Starts with the real-life key names from the live model where
+        the crash was first observed (2026-05-26 bringup). String hashes
+        are randomized per process (PYTHONHASHSEED), so a handful of
+        keys keeps its insertion order under set iteration in a few
+        percent of runs; the full multi-layer key set below makes that
+        vanishingly unlikely, so the test exercises the bug every run.
         """
-        names = [
-            "causal_lm.input_encoder.embedding.weight",
-            "causal_lm.layer_stack.layers.0.feedforward.up_proj.weight",
-            "causal_lm.layer_stack.layers.0.feedforward.gate_proj.weight",
-            "causal_lm.layer_stack.layers.0.feedforward.down_proj.weight",
-            "causal_lm.layer_stack.layers.0.attention.query_linear.weight",
-        ]
-        # Sanity check on the test fixture: these keys MUST reorder
+        names = ["causal_lm.input_encoder.embedding.weight"]
+        for layer in range(8):
+            prefix = f"causal_lm.layer_stack.layers.{layer}"
+            names += [
+                f"{prefix}.feedforward.up_proj.weight",
+                f"{prefix}.feedforward.gate_proj.weight",
+                f"{prefix}.feedforward.down_proj.weight",
+                f"{prefix}.attention.query_linear.weight",
+                f"{prefix}.attention.key_linear.weight",
+                f"{prefix}.attention.value_linear.weight",
+                f"{prefix}.attention.output_linear.weight",
+            ]
+        # Sanity check on the test fixture: these keys must reorder
         # under set iteration, otherwise the test wouldn't actually
-        # exercise the bug. CPython 3.12 set-iter for this specific
-        # set moves attention.query_linear to slot 1.
+        # exercise the bug.
         assert list(set(names)) != names, (
-            "Test fixture's keys no longer reorder under set iteration "
-            "on this CPython — pick different keys to keep the test "
-            "actually exercising the #44 regression."
+            "Test fixture's keys did not reorder under set iteration; "
+            "the test would not exercise the #44 regression."
         )
 
         weight_map = {n: "shard1.bin" for n in names}
