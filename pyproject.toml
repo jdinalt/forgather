@@ -30,9 +30,14 @@ dependencies = [
     # removed.
     "tensorboard >= 2.21",
     "tokenizers ~= 0.22",
+    # torch and its companion packages (torchvision, torchao) accept patch
+    # releases only; upgrading torch means moving all three together and
+    # re-testing pipeline parallel on multiple GPUs.
     "torch ~= 2.10.0",
-    "torchvision ~= 0.24",
-    "transformers ~= 5.0",
+    "torchvision ~= 0.25.0",
+    # Exact pin: even transformers patch releases can break us. The hf_causal
+    # template depends on internals (_pp_plan merging, generate() kwargs).
+    "transformers == 5.24.1",
     # Embedding model for the optional docs vector/hybrid search. Imported
     # lazily (only when building the index or running a vector search), so it
     # adds no import-time cost; torch is already a dependency, so the marginal
