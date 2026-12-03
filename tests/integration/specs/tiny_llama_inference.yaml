@@ -27,3 +27,8 @@ gpu_requirement: 1
 markers:
   - integration
   - slow
+# The inference server initializes weights on the GPU before loading the
+# checkpoint; that init (trunc_normal_ -> erfinv) is JIT-compiled through
+# NVRTC and fails on GPUs newer than the torch build (issue #246).
+xfail_if:
+  - gpu_newer_than_torch_build

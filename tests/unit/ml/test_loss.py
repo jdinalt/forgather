@@ -7,11 +7,17 @@ while using less memory for large vocabulary models.
 """
 
 import unittest
+from pathlib import Path
 
 import torch
 from torch import FloatTensor, LongTensor
 
 from forgather.ml.loss import CausalLoss, ChunkedCausalLoss
+
+# modelsrc/transformer is not a package; its modules are imported by path.
+_MODELSRC_TRANSFORMER = str(
+    Path(__file__).resolve().parents[3] / "modelsrc" / "transformer"
+)
 
 
 class TestCausalLoss(unittest.TestCase):
@@ -186,11 +192,14 @@ class TestCausalLoss(unittest.TestCase):
         loss_standard = standard_loss(logits, labels)
         loss_chunked = chunked_loss(logits, labels)
 
-        # bfloat16 has less precision, so use looser tolerance
-        self.assertAlmostEqual(
-            loss_standard.item(),
-            loss_chunked.item(),
-            places=3,
+        # Both losses are bf16 scalars (~11 here, where one bf16 ulp is
+        # 0.0625), so differing rounding legitimately moves them by an ulp;
+        # compare relatively rather than to fixed decimal places.
+        torch.testing.assert_close(
+            loss_chunked.float(),
+            loss_standard.float(),
+            rtol=1e-2,
+            atol=0.0,
             msg="Chunked loss should match standard loss with bfloat16",
         )
 
@@ -253,11 +262,14 @@ class TestChunkedLossMemoryEfficiency(unittest.TestCase):
         loss_standard = standard_loss(logits.clone(), labels)
         loss_chunked = chunked_loss(logits.clone(), labels)
 
-        # Verify they match (with tolerance for bfloat16)
-        self.assertAlmostEqual(
-            loss_standard.item(),
-            loss_chunked.item(),
-            places=3,
+        # Verify they match. Both losses are bf16 scalars (~12 here, where one
+        # bf16 ulp is 0.0625), so differing rounding legitimately moves them
+        # by an ulp; compare relatively rather than to fixed decimal places.
+        torch.testing.assert_close(
+            loss_chunked.float(),
+            loss_standard.float(),
+            rtol=1e-2,
+            atol=0.0,
             msg=f"Losses should match: standard={loss_standard.item():.6f}, chunked={loss_chunked.item():.6f}",
         )
 
@@ -501,7 +513,7 @@ class TestSoftcappedLoss(unittest.TestCase):
     def _make_softcapped(self, hidden_dim, vocab_size, softcap):
         import sys
 
-        sys.path.insert(0, "/home/dinalt/code/forgather/modelsrc/transformer")
+        sys.path.insert(0, _MODELSRC_TRANSFORMER)
         from softcapped_linear import SoftcappedLinear
 
         lm_head = SoftcappedLinear(
@@ -539,7 +551,7 @@ class TestSoftcappedLoss(unittest.TestCase):
         """With softcap=None, SoftcappedLinear output must match nn.Linear exactly."""
         import sys
 
-        sys.path.insert(0, "/home/dinalt/code/forgather/modelsrc/transformer")
+        sys.path.insert(0, _MODELSRC_TRANSFORMER)
         from softcapped_linear import SoftcappedLinear
 
         torch.manual_seed(1)
@@ -555,7 +567,7 @@ class TestSoftcappedLoss(unittest.TestCase):
         """With softcap set, output must equal softcap * tanh(raw / softcap)."""
         import sys
 
-        sys.path.insert(0, "/home/dinalt/code/forgather/modelsrc/transformer")
+        sys.path.insert(0, _MODELSRC_TRANSFORMER)
         from softcapped_linear import SoftcappedLinear
 
         capped = SoftcappedLinear(16, 32, bias=False, softcap=self.SOFTCAP).to(

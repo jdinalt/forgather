@@ -72,6 +72,18 @@ def _walk_routes(routes):
                     # Inner paths are relative to the mount; prefix.
                     inner_path, inner_kind, inner_obj = inner
                     yield (path.rstrip("/") + inner_path, inner_kind, inner_obj)
+        elif hasattr(r, "original_router") and hasattr(r, "include_context"):
+            # FastAPI >= 0.16x keeps ``include_router`` lazy: the parent
+            # holds an ``_IncludedRouter`` wrapper whose routes are the
+            # included router's own (un-prefixed) routes. Recurse with
+            # the include prefix applied. Older FastAPI copied prefixed
+            # routes onto the parent directly, which the branches below
+            # already handle.
+            prefix = getattr(r.include_context, "prefix", "") or ""
+            for inner_path, inner_kind, inner_obj in _walk_routes(
+                r.original_router.routes
+            ):
+                yield (prefix.rstrip("/") + inner_path, inner_kind, inner_obj)
         elif isinstance(r, (APIWebSocketRoute, WebSocketRoute)):
             yield (r.path, "websocket", r)
         elif isinstance(r, (APIRoute, StarletteRoute)):
@@ -120,6 +132,27 @@ class TestRouteAuthCoverage:
             "AuthMiddleware:\n"
             + "\n".join(f"  {kind:9} {cls:24} {path}" for path, kind, cls in offenders)
         )
+
+    def test_walker_sees_every_openapi_path(self, app):
+        """_walk_routes must reach every route FastAPI itself documents.
+
+        The walker depends on FastAPI/Starlette router internals (e.g. the
+        lazy ``_IncludedRouter`` wrapper). If a FastAPI release changes them
+        so that routes are skipped, the coverage test above would pass
+        vacuously; cross-check against the public OpenAPI schema instead.
+        """
+        import re
+
+        # OpenAPI drops Starlette path converters: "{path:path}" -> "{path}".
+        walked = {
+            re.sub(r"\{(\w+):\w+\}", r"{\1}", path)
+            for path, kind, _ in _walk_routes(app.routes)
+            if kind in ("http", "websocket")
+        }
+        documented = set(app.openapi()["paths"])
+        assert documented, "app.openapi() lists no paths"
+        missing = sorted(documented - walked)
+        assert not missing, f"Routes _walk_routes did not reach: {missing}"
 
     def test_open_paths_correspond_to_registered_routes(self, app):
         """Every entry in _OPEN_PATHS must match a real registered route.

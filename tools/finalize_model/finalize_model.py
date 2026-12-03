@@ -249,11 +249,30 @@ def _apply_quantize(model, recipe: str) -> None:
         )
         return
 
+    from forgather.ml.qat_recipes import requires_cuda_bf16
+
+    base_config = recipe_to_base_config(recipe)
+    if requires_cuda_bf16(base_config):
+        # tinygemm int4 has no CPU kernel and accepts only bf16 weights.
+        if not torch.cuda.is_available():
+            raise RuntimeError(
+                f"--quantize {recipe} needs a CUDA GPU with compute capability "
+                "8.0+ (torch's tinygemm int4 kernel); none is available."
+            )
+        param = next(model.parameters())
+        if param.device.type != "cuda" or param.dtype != torch.bfloat16:
+            logger.info(
+                f"Quantize ({recipe}): moving model from {param.dtype} on "
+                f"{param.device} to bfloat16 on cuda (tinygemm int4 is "
+                "CUDA/bf16-only)"
+            )
+            model.to(device="cuda", dtype=torch.bfloat16)
+
     logger.info(
         f"Quantize ({recipe}): running torchao prepare→convert on "
         f"{linear_count} nn.Linear modules"
     )
-    install_torchao_quantization(model, recipe_to_base_config(recipe))
+    install_torchao_quantization(model, base_config)
 
 
 def main(argv=None):

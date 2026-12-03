@@ -62,6 +62,19 @@ def pytest_collection_modifyitems(items):
         for marker_name in spec.markers:
             item.add_marker(getattr(pytest.mark, marker_name))
 
+        # Strict xfail under known-broken hardware conditions
+        for cond_name in spec.xfail_if:
+            from tests.utils.cuda_arch import CONDITIONS
+
+            if cond_name not in CONDITIONS:
+                raise ValueError(
+                    f"{spec.test_id}: unknown xfail_if condition {cond_name!r}; "
+                    f"known: {sorted(CONDITIONS)}"
+                )
+            reason = CONDITIONS[cond_name]()
+            if reason:
+                item.add_marker(pytest.mark.xfail(reason=reason, strict=True))
+
         # Skip if not enough GPUs
         if spec.gpu_requirement > gpu_count:
             item.add_marker(

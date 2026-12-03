@@ -283,16 +283,12 @@ RUN --mount=type=cache,target=/root/.cache/uv,uid=${USER_UID},gid=${USER_GID},sh
 
 # cut-cross-entropy from source for bf16/fp16 numerical stability
 # (the pip release lacks the accum_e_fp32 / accum_c_fp32 features).
+# Pinned to the 25.9.3 version-bump commit; bump deliberately.
 RUN --mount=type=cache,target=/root/.cache/uv,uid=${USER_UID},gid=${USER_GID},sharing=locked \
     export UV_CACHE_DIR=/root/.cache/uv \
     && umask 0002 \
     && uv pip install --python ${VENV_DIR}/bin/python \
-        "cut-cross-entropy @ git+https://github.com/apple/ml-cross-entropy.git"
-
-# TensorBoard <= 2.20.0 imports `pkg_resources` at module load, but
-# setuptools 82 (Feb 2026) removed it. Backport the fix.
-RUN umask 0002 \
-    && ${VENV_DIR}/bin/python ${REPO_DIR}/docker/patches/fix_tensorboard_pkg_resources.py
+        "cut-cross-entropy @ git+https://github.com/apple/ml-cross-entropy.git@b7a02791b234e187b524fb1dba6a812d521b203a"
 
 # Build the SPA bundle in-image. Output lands at
 # ${REPO_DIR}/tools/forgather_server/webui/dist/ — exactly where

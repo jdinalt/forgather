@@ -31,7 +31,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 # Base (un-suffixed) model dir name the diloco default config resolves to.
-_BASE = "tinyv2"
+_BASE = "small"
 
 
 def _resolved_output_dir(**kwargs) -> str:

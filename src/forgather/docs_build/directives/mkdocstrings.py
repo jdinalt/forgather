@@ -238,6 +238,25 @@ def _is_public(name: str, member: Any) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _enum_name(kind: Any) -> str:
+    """Return a griffe enum member (ParameterKind, DocstringSectionKind)
+    as its member name (``positional_only``, ``other_parameters``, ...).
+
+    Use the enum's ``.name``: ``str(kind)`` yields the member *value*
+    (``"positional-only"``, ``"other parameters"``) on griffe releases
+    whose enums mix in ``str``.
+    """
+    name = getattr(kind, "name", None)
+    if name is not None:
+        return name
+    return str(kind).rsplit(".", 1)[-1]
+
+
+def _param_kind(p: Any) -> str:
+    """Return the griffe ParameterKind of ``p`` as its member name."""
+    return _enum_name(p.kind)
+
+
 def _signature(func: Any, *, owner_name: str, is_init: bool) -> str:
     parts: list[str] = []
     saw_pos_only = False
@@ -246,7 +265,7 @@ def _signature(func: Any, *, owner_name: str, is_init: bool) -> str:
     for p in func.parameters:
         if p.name == "self":
             continue
-        kind = str(p.kind).rsplit(".", 1)[-1]
+        kind = _param_kind(p)
 
         # Close the positional-only run *before* appending the first
         # non-positional-only param so the slash lands in the right
@@ -272,7 +291,7 @@ def _signature(func: Any, *, owner_name: str, is_init: bool) -> str:
 
 
 def _render_param(p: Any) -> str:
-    kind = str(p.kind).rsplit(".", 1)[-1]
+    kind = _param_kind(p)
     prefix = ""
     if kind == "var_positional":
         prefix = "*"
@@ -300,7 +319,7 @@ def _format_docstring(obj: Any) -> str:
         return ds.value or "_No documentation._"
     rendered: list[str] = []
     for sec in sections:
-        kind = str(sec.kind).rsplit(".", 1)[-1]
+        kind = _enum_name(sec.kind)
         block = _format_section(kind, sec.value)
         if block:
             rendered.append(block)
@@ -372,7 +391,7 @@ def _format_examples(entries: Iterable[Any]) -> str:
             out.append(str(entry))
             continue
         kind, value = entry
-        kind_name = str(kind).rsplit(".", 1)[-1]
+        kind_name = _enum_name(kind)
         if kind_name == "text":
             out.append(str(value).strip())
             out.append("")

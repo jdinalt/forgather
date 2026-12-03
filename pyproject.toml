@@ -17,28 +17,43 @@ license = "MIT"
 requires-python = ">=3.12"
 
 dependencies = [
-    "accelerate ~= 1.11",
-    "datasets ~= 4.3",
+    # accelerate, datasets, huggingface-hub and tokenizers accept patch
+    # releases only: move them deliberately, together with transformers, and
+    # re-test. huggingface-hub is a transitive dependency, pinned here because
+    # its releases change hub behavior we depend on, such as which dataset ids
+    # it accepts.
+    "accelerate ~= 1.16.0",
+    "datasets ~= 4.8.5",
+    "huggingface-hub ~= 1.33.0",
     "ipython >= 8.12.3",
     "Jinja2 ~= 3.1",
     "matplotlib ~= 3.8",
-    "numpy ~= 1.26",
+    # >= 2: current pyarrow (via datasets) requires the numpy 2 ABI.
+    "numpy >= 2, < 3",
     "platformdirs ~= 3.10",
     "PyYAML ~= 6.0",
-    "tensorboard ~= 2.16",
-    "tokenizers ~= 0.22",
+    # >= 2.21: earlier releases import pkg_resources, which setuptools 82
+    # removed.
+    "tensorboard >= 2.21",
+    "tokenizers ~= 0.23.3",
+    # torch and its companion packages (torchvision, torchao) accept patch
+    # releases only; upgrading torch means moving all three together and
+    # re-testing pipeline parallel on multiple GPUs.
     "torch ~= 2.10.0",
-    "torchvision ~= 0.24",
-    "transformers ~= 5.0",
+    "torchvision ~= 0.25.0",
+    # Exact pin: even transformers patch releases can break us. The hf_causal
+    # template depends on internals (_pp_plan merging, generate() kwargs).
+    "transformers == 5.24.1",
     # Embedding model for the optional docs vector/hybrid search. Imported
     # lazily (only when building the index or running a vector search), so it
     # adds no import-time cost; torch is already a dependency, so the marginal
     # install/container weight is small.
-    "sentence-transformers >= 3.0",
+    "sentence-transformers ~= 6.3.0",
     "tqdm ~= 4.65",
     "aiohttp ~= 3.9",
     "torchao ~= 0.16.0",
-    "torchdata ~= 0.11",
+    # StatefulDataLoader is tied to the torch release; move with torch.
+    "torchdata ~= 0.11.0",
     # Used on-disk for sharded checkpoints and on-the-wire for the DiLoCo bulk
     # transport (issue #154). Promoted from a transitive import to an explicit
     # dependency now that the wire path depends on it.
@@ -47,32 +62,43 @@ dependencies = [
     # regenerates the committed proto stubs (proto/generate.sh). Both in the main
     # deps per the repo's no-optional-extras policy — a ~6 MB wheel is negligible
     # next to PyTorch/CUDA.
-    "grpcio ~= 1.80",
-    "grpcio-tools ~= 1.80",
+    "grpcio ~= 1.86.0",
+    "grpcio-tools ~= 1.86.0",
+    # The committed bulk_pb2.py stubs validate the protobuf runtime version
+    # at import; declare protobuf so it cannot drift to an unvalidated major.
+    "protobuf ~= 7.36.2",
     # Pinned because tools/forgather_server/asgi_tls_protocol.py subclasses
     # uvicorn.protocols.http.{h11,httptools}_impl (private paths) to surface
     # the peer's TLS client cert on the ASGI scope. A uvicorn bump that
     # changes those protocol classes can break inter-node mTLS auth at
     # runtime — pinning lets `pip install` fail loudly instead.
     "uvicorn >= 0.46, < 0.47",
-    "websockets",
-    "fastapi",
-    "httpx",
-    "zeroconf",
+    # Patch releases only for the packages below: FastAPI ships breaking
+    # changes in 0.x minor releases and test_auth_coverage walks its router
+    # internals; websockets and the openai/anthropic SDKs remove APIs across
+    # releases.
+    "websockets ~= 17.4.0",
+    "fastapi ~= 0.165.0",
+    "httpx ~= 0.29.0",
+    "zeroconf ~= 0.154.0",
     "psutil",
     "nvidia-ml-py",
-    "openai",
-    "anthropic",
-    "huggingface_hub",
-    "cryptography",
+    "openai ~= 3.62.2",
+    "anthropic ~= 2.16.0",
+    # Inter-node mTLS (certificate generation and verification).
+    "cryptography ~= 51.0.0",
     "pytest >= 7.0.0",
     "pytest-cov >= 4.0.0",
     "pytest-mock >= 3.10.0",
     "black",
     "isort",
     "cut-cross-entropy >= 25.1",
-    "liger-kernel",
-    "triton",
+    # liger-kernel tracks transformers and triton internals; patch releases only.
+    "liger-kernel ~= 0.8.5",
+    # CUDA torch pins triton exactly, but CPU torch does not constrain it, so
+    # without this the CPU images resolve a triton built for a newer torch.
+    # Keep it at the version torch 2.10 pins; move it together with torch.
+    "triton ~= 3.6.0",
     "dacite",
     # Documentation toolchain. Bundled into the base install (rather
     # than gated behind a [docs] extra) because the dep-tree footprint
@@ -82,6 +108,13 @@ dependencies = [
     "mkdocs >= 1.6",
     "mkdocs-material >= 9.5",
     "mkdocstrings[python] >= 0.25",
+    # docs_build imports griffe directly (signature rendering), so declare it
+    # rather than rely on mkdocstrings-python pulling it in. Both accept patch
+    # releases only: docs_build depends on details of griffe's enums and
+    # signature model.
+    # griffe is distributed as "griffelib"; the import name is still griffe.
+    "mkdocstrings-python ~= 2.0.11",
+    "griffelib ~= 2.4.1",
     "mkdocs-jupyter >= 0.24",
 ]
 version = "1.2.0"

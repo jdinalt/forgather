@@ -122,6 +122,14 @@ forgather finalize output_models/bf16_run out/bf16_int8_int4_ptq \
     --quantize int8-dynamic-act-int4-weight
 ```
 
+`--quantize int4-weight-only` packs weights for torch's CUDA tinygemm
+kernel, which accepts only bfloat16 weights and has no CPU
+implementation. Finalize therefore converts the model to bfloat16 and
+quantizes on the GPU even when `--device` is `cpu` (the default), and
+fails with an error if no CUDA GPU with compute capability 8.0 or newer
+is available.
+The resulting model only runs on such GPUs.
+
 When `--quantize` is set, finalize always writes `.bin`: torchao's
 quantized tensor subclasses don't expose a single `.storage().data_ptr()`,
 which the safetensors writer requires. If `--safetensors` is passed

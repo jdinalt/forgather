@@ -65,6 +65,10 @@ class IntegrationSpec:
     gpu_requirement: int = 1
     timeout: int = 300
     markers: list[str] = field(default_factory=lambda: ["integration"])
+    # Named hardware conditions (tests/utils/cuda_arch.py CONDITIONS) under
+    # which the spec is a known failure; applied as strict xfails, so the
+    # spec fails loudly once the condition no longer breaks it.
+    xfail_if: list[str] = field(default_factory=list)
 
 
 def _load_spec(path: Path) -> IntegrationSpec:

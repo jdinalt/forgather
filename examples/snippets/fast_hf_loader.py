@@ -25,7 +25,7 @@ Usage Examples:
 
     # Custom dataset
     python fast_hf_loader.py ~/path/to/tokenizer \\
-        --dataset wikitext \\
+        --dataset Salesforce/wikitext \\
         --dataset-name wikitext-2-raw-v1 \\
         --split "train[:1000]"
 
