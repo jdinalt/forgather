@@ -20,8 +20,8 @@ dependencies = [
     # accelerate, datasets, huggingface-hub and tokenizers accept patch
     # releases only: move them deliberately, together with transformers, and
     # re-test. huggingface-hub is a transitive dependency, pinned here because
-    # its updates have broken us before (it started rejecting un-namespaced
-    # dataset ids such as "wikitext").
+    # its releases change hub behavior we depend on, such as which dataset ids
+    # it accepts.
     "accelerate ~= 1.16.0",
     "datasets ~= 4.8.5",
     "huggingface-hub ~= 1.33.0",
@@ -71,9 +71,9 @@ dependencies = [
     # runtime — pinning lets `pip install` fail loudly instead.
     "uvicorn >= 0.46, < 0.47",
     # Patch releases only for the packages below: FastAPI ships breaking
-    # changes in 0.x minor releases (one broke test_auth_coverage via the lazy
-    # _IncludedRouter), and websockets and the openai/anthropic SDKs remove
-    # APIs across releases.
+    # changes in 0.x minor releases and test_auth_coverage walks its router
+    # internals; websockets and the openai/anthropic SDKs remove APIs across
+    # releases.
     "websockets ~= 17.4.0",
     "fastapi ~= 0.165.0",
     "httpx",
@@ -103,7 +103,8 @@ dependencies = [
     "mkdocstrings[python] >= 0.25",
     # docs_build imports griffe directly (signature rendering), so declare it
     # rather than rely on mkdocstrings-python pulling it in. Both accept patch
-    # releases only: a griffe change already broke rendered signatures once.
+    # releases only: docs_build depends on details of griffe's enums and
+    # signature model.
     # griffe is distributed as "griffelib"; the import name is still griffe.
     "mkdocstrings-python ~= 2.0.11",
     "griffelib ~= 2.4.1",
