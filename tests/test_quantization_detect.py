@@ -237,3 +237,41 @@ def test_install_int4_weight_only_rejects_cpu_fp32():
         install_torchao_quantization(
             model, recipe_to_base_config("int4-weight-only")
         )
+
+
+@needs_cuda
+@pytest.mark.parametrize("std", [0.005, 0.01, 0.02, 0.05])
+def test_int4_weight_only_error_matches_unclamped_minmax(std: float):
+    """int4-weight-only quantizes like unclamped per-group min/max.
+
+    torchao's tinygemm qparams clamp group scales to bf16 eps (2**-7),
+    which at typical trained-weight scales (std ~0.01) more than doubles
+    the quantization error; install_torchao_quantization pre-scales to
+    avoid it. Min/max 4-bit quantization of Gaussian weights has a
+    relative error of ~0.10 at every scale.
+    """
+    torch.manual_seed(0)
+    model = torch.nn.Sequential(torch.nn.Linear(1024, 1024, bias=False))
+    model = model.to(device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        model[0].weight.normal_(0, std)
+    w = model[0].weight.detach().float().clone()
+    install_torchao_quantization(model, recipe_to_base_config("int4-weight-only"))
+    assert type(model[0].weight).__name__ == "Int4TilePackedTo4dTensor"
+    eye = torch.eye(1024, device="cuda", dtype=torch.bfloat16)
+    w_deq = model(eye).float().t()
+    rel_err = ((w_deq - w).norm() / w.norm()).item()
+    assert rel_err < 0.11, f"relative weight error {rel_err:.3f} at std={std}"
+
+
+@needs_cuda
+def test_int4_weight_only_restores_skipped_linears_exactly():
+    """Linears torchao leaves unquantized must not keep the pre-scale."""
+    torch.manual_seed(0)
+    # in_features=200 is not a multiple of group_size=128: torchao skips it.
+    model = torch.nn.Sequential(torch.nn.Linear(200, 128, bias=False))
+    model = model.to(device="cuda", dtype=torch.bfloat16)
+    w = model[0].weight.detach().clone()
+    install_torchao_quantization(model, recipe_to_base_config("int4-weight-only"))
+    assert type(model[0].weight).__name__ != "Int4TilePackedTo4dTensor"
+    assert torch.equal(model[0].weight.detach(), w)

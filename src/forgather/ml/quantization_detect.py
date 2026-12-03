@@ -57,12 +57,76 @@ def install_torchao_quantization(module, base_config) -> None:
 
     from forgather.ml.qat_recipes import qat_prepare_config, requires_cuda_bf16
 
-    if requires_cuda_bf16(base_config):
+    tinygemm = requires_cuda_bf16(base_config)
+    if tinygemm:
         _check_cuda_bf16_linears(module)
+        prescaled = _prescale_linear_weights(module)
 
     _register_torchao_safe_globals()
     quantize_(module, QATConfig(qat_prepare_config(base_config), step="prepare"))
     quantize_(module, QATConfig(base_config, step="convert"))
+
+    if tinygemm:
+        _undo_prescale(module, prescaled)
+
+
+# torchao 0.16's tinygemm qparams (Int4TilePackedTo4dTensor.from_hp ->
+# _choose_qparams_affine_tinygemm) clamp every group scale to at least
+# torch.finfo(bfloat16).eps = 2**-7, and Int4WeightOnlyConfig exposes no eps.
+# A group of 128 weights needs a value range above 15 * 2**-7 ~= 0.117 to
+# escape the clamp, so typical trained weights (std ~0.01-0.03) are rounded
+# 1-4x too coarsely: relative weight error 0.11-0.45 instead of ~0.10. It also
+# diverges from the QAT fake quantizer, which has no such clamp. Quantizing
+# weights multiplied by a power of two and dividing the stored scales and
+# zero points by it afterwards gives exactly the unclamped min/max
+# quantization (power-of-two scaling is exact in bf16).
+_TINYGEMM_PRESCALE = 2.0**12
+
+
+def _prescale_linear_weights(module) -> list[str]:
+    """Multiply every nn.Linear weight by _TINYGEMM_PRESCALE; return names."""
+    import torch
+
+    names = []
+    with torch.no_grad():
+        for name, m in module.named_modules():
+            if isinstance(m, torch.nn.Linear):
+                m.weight.mul_(_TINYGEMM_PRESCALE)
+                names.append(name)
+    return names
+
+
+def _undo_prescale(module, names: list[str]) -> None:
+    """Undo _prescale_linear_weights after convert, or raise.
+
+    Tile-packed weights get their scale/zero divided back; linears torchao
+    left unquantized get their weight divided back. Anything else means the
+    torchao internals changed and the model would be silently mis-scaled.
+    """
+    import torch
+
+    modules = dict(module.named_modules())
+    with torch.no_grad():
+        for name in names:
+            w = modules[name].weight
+            cls_name = type(w).__name__
+            if cls_name == "Int4TilePackedTo4dTensor":
+                sz = getattr(w, "scale_and_zero", None)
+                if not isinstance(sz, torch.Tensor) or sz.shape[-1] != 2:
+                    raise RuntimeError(
+                        f"{name!r}: Int4TilePackedTo4dTensor has no "
+                        "scale_and_zero[..., 2] tensor; torchao internals "
+                        "changed, update quantization_detect._undo_prescale"
+                    )
+                sz.div_(_TINYGEMM_PRESCALE)
+            elif type(w) in (torch.Tensor, torch.nn.Parameter):
+                w.div_(_TINYGEMM_PRESCALE)
+            else:
+                raise RuntimeError(
+                    f"{name!r}: unexpected weight type {cls_name} after "
+                    "int4-weight-only convert; cannot undo the tinygemm "
+                    "pre-scale"
+                )
 
 
 def _check_cuda_bf16_linears(module) -> None:

@@ -118,6 +118,13 @@ Important nuances:
   `tile_packed_to_4d`. Both use the same asymmetric per-group min/max
   scheme; they differ only in that tinygemm stores scales and zero points
   in bf16, which moves about 3% of weights to an adjacent int4 level.
+- **torchao's tinygemm quantizer clamps each group's scale to at least the
+  bf16 epsilon (2^-7)**, which at typical trained-weight scales (std
+  around 0.01-0.03) would round weights up to 4x too coarsely. Forgather
+  quantizes the weights multiplied by a power of two and divides the
+  stored scales and zero points back, which is exact in bf16, so the
+  result is plain per-group min/max quantization at any weight scale
+  (`forgather.ml.quantization_detect.install_torchao_quantization`).
 - **`int8-dynamic-act-int4-weight` quantizes both sides.** Its win is
   storage *and* (on hardware with int8 mma kernels) compute. Its risk is
   the int8 activation path: dynamic per-token scaling is fairly robust,
