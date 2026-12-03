@@ -727,6 +727,12 @@ The runtime image (`docker/runtime/`) mounts a state volume at
 the same directory the TLS module uses, so any TLS state lives in
 the volume and persists across `docker rm`.
 
+The container's server listens on `0.0.0.0`, so it starts only with
+TLS state in place (one of the patterns below) or with
+`./fgd --runtime server --insecure` — plaintext, for a protected LAN.
+Without either, the server exits at startup; `./fgd` shows its log and
+the two options.
+
 Four deployment patterns:
 
 **0. Bake the TLS state into the image (recommended for clusters):**

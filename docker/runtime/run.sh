@@ -99,6 +99,16 @@
 #                                         #   multi-node testing flow where
 #                                         #   token wrangling across N
 #                                         #   containers is friction.
+#   INSECURE=1                            # default: unset. When set, the
+#                                         #   server starts with --insecure:
+#                                         #   plaintext HTTP on 0.0.0.0.
+#                                         #   The server refuses a
+#                                         #   non-loopback bind without TLS
+#                                         #   otherwise, so a container needs
+#                                         #   TLS_INIT (or TLS state in its
+#                                         #   volume) or this. PROTECTED-LAN
+#                                         #   ONLY: tokens cross the wire in
+#                                         #   cleartext.
 #   TLS_INIT=1                            # default: unset. When set on first
 #                                         #   start of a container whose
 #                                         #   state volume has no TLS state
@@ -198,6 +208,11 @@ CLUSTER_ADDRESS="${CLUSTER_ADDRESS:-}"
 # operational friction. Default off — production deployments leave the
 # token gate in place.
 NO_AUTH="${NO_AUTH:-}"
+# INSECURE=1 starts the server with --insecure: plaintext HTTP on its
+# non-loopback bind. The container's server listens on 0.0.0.0, which
+# the server refuses without TLS unless told --insecure. Protected LAN
+# only.
+INSECURE="${INSECURE:-}"
 # TLS_INIT=1 runs `forgather tls init` inside the container on first
 # start (no-op if TLS state already exists in the mounted volume).
 # Convenience for single-machine HTTPS bring-up; multi-node setups
@@ -370,13 +385,13 @@ EOF
         EXTRA_PORTS_FINAL=""
     fi
 
-    # When CLUSTER, NO_AUTH, or TLS_INIT is set, override the image's
+    # When CLUSTER, NO_AUTH, INSECURE or TLS_INIT is set, override the image's
     # default CMD so the server starts with the right flags (and TLS
     # state, if applicable). We replicate the default arguments
     # (-H 0.0.0.0 -p 8765) so operators don't have to think about the
     # base CMD; they only care about --cluster / address / auth / tls.
     CMD_ARGS=()
-    if [[ -n "${CLUSTER}" || -n "${NO_AUTH}" || -n "${TLS_INIT}" ]]; then
+    if [[ -n "${CLUSTER}" || -n "${NO_AUTH}" || -n "${INSECURE}" || -n "${TLS_INIT}" ]]; then
         local server_args=(forgather server -H 0.0.0.0 -p 8765)
         if [[ -n "${CLUSTER}" ]]; then
             server_args+=(--cluster "${CLUSTER}")
@@ -387,6 +402,10 @@ EOF
         if [[ -n "${NO_AUTH}" ]]; then
             server_args+=(--no-auth)
             echo "[run.sh]   auth: DISABLED (NO_AUTH=${NO_AUTH}); trusted-LAN only" >&2
+        fi
+        if [[ -n "${INSECURE}" ]]; then
+            server_args+=(--insecure)
+            echo "[run.sh]   transport: plaintext HTTP (INSECURE=${INSECURE}); protected-LAN only" >&2
         fi
         if [[ -n "${TLS_INIT}" ]]; then
             # Wrap server launch with a one-shot `tls init` if no TLS
@@ -438,8 +457,13 @@ EOF
         "${IMAGE}" \
         "${CMD_ARGS[@]}" > /dev/null
 
-    echo "[run.sh] container started; waiting for auth token..." >&2
-    print_url_banner 30 || true
+    echo "[run.sh] container started; waiting for the server..." >&2
+    # 2 = the server exited (already explained); 1 = no token yet.
+    local rc=0
+    print_url_banner 30 || rc=$?
+    if [[ "${rc}" == 2 ]]; then
+        exit 1
+    fi
 }
 
 # Print the clickable logged-in URL for the running container. Host +
@@ -451,9 +475,58 @@ EOF
 # The operator gets a URL with the token embedded and doesn't have to
 # chase it down. The token file is created by the server on first
 # start and persists in the state volume across restarts.
+# Wait until the server answers its health endpoint, or the container
+# exits (the server is its main process). On exit, show why and the
+# usual remedy. Returns non-zero unless the server answered.
+wait_for_server() {
+    local wait="${1:-30}" i scheme
+    scheme="$(detect_scheme_in_container 2> /dev/null || echo http)"
+    for ((i = 0; i < wait; i++)); do
+        if [[ "$(docker inspect -f '{{.State.Running}}' "${NAME}" 2> /dev/null)" != true ]]; then
+            cat >&2 <<EOF
+
+[run.sh] the server exited during startup (container ${NAME} stopped).
+[run.sh] last lines of its log:
+EOF
+            local log
+            log="$(docker logs --tail 15 "${NAME}" 2>&1)"
+            sed 's/^/    /' <<< "${log}" >&2
+            # The server's TLS policy refusal: the expected first-start
+            # outcome until the container is told which way to go.
+            if grep -q "refusing to bind non-loopback host" <<< "${log}"; then
+                cat >&2 <<EOF
+
+[run.sh] The container's server listens on 0.0.0.0, which it refuses
+[run.sh] without TLS. Recreate the container with one of (plus any
+[run.sh] other options you use):
+  ./fgd --runtime recreate --tls-init    # HTTPS with a local CA
+  ./fgd --runtime recreate --insecure    # plaintext; protected LAN only
+EOF
+            fi
+            return 2
+        fi
+        if docker exec "${NAME}" python -c '
+import ssl, sys, urllib.request
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+urllib.request.urlopen(sys.argv[1] + "/api/health", timeout=2, context=ctx)
+' "${scheme}://127.0.0.1:8765" > /dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
 print_url_banner() {
     local wait="${1:-10}"
     local url_host url_port netmode published
+    local rc=0
+    wait_for_server $((wait > 30 ? wait : 30)) || rc=$?
+    if [[ "${rc}" == 2 ]]; then
+        return 2
+    fi
     netmode="$(docker inspect -f '{{.HostConfig.NetworkMode}}' "${NAME}" 2>/dev/null || echo bridge)"
     if [[ "${netmode}" == "host" ]]; then
         # The server binds 0.0.0.0:8765 directly on the host.

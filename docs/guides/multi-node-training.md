@@ -197,19 +197,24 @@ self-contained image baked from one commit. **The supported way
 to deploy a Forgather cluster**: build once, push or
 `docker save`/`load`, run identical copies on N nodes. The
 runtime image's `--cluster` plumbing is first-class — see
-[Docker images](../getting-started/docker.md) for the full env-var
-surface. Quick start:
+[Docker images](../getting-started/docker.md) for all of its
+options. Quick start:
 
 ```bash
-./fgd --runtime server --network host --cluster lab
+./fgd --runtime server --network host --cluster lab --insecure
 # Or for testing on a trusted LAN with no token gate:
-./fgd --runtime server --network host --cluster lab --no-auth
+./fgd --runtime server --network host --cluster lab --no-auth --insecure
 ```
 
 `--network host` is **required** for multi-node — mDNS multicast
-doesn't traverse Docker bridge networks. `--no-auth` skips the
-bearer-token gate so cluster CLIs across N containers don't have
-to fetch tokens; trusted-LAN only.
+doesn't traverse Docker bridge networks. The server listens on the
+network, which it refuses without TLS: `--insecure` opts into
+plaintext on a protected LAN; for an untrusted network, give every
+node a certificate from one CA instead (see
+[TLS](../operations/tls.md#multi-node-cluster) — the runtime image can
+carry it baked in). `--no-auth` skips the bearer-token gate so cluster
+CLIs across N containers don't have to fetch tokens; trusted-LAN
+only.
 
 For an end-to-end script that builds, deploys, runs, verifies, and
 tears down a multi-node test against the runtime image, see

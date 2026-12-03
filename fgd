@@ -60,7 +60,11 @@
 #   --cluster-address IP
 #                       Address to advertise to cluster peers.
 #   --no-auth           Disable the login token. Trusted LAN only.
-#   --tls-init          Provision TLS on first start.
+#   --tls-init          Provision TLS on first start (HTTPS).
+#   --insecure          Serve plaintext HTTP. Protected LAN only.
+#                       The runtime server listens on 0.0.0.0 and needs
+#                       one of --tls-init / --insecure (or TLS already in
+#                       its state volume) to start.
 #   --state-volume VOL  Volume or host path for server state
 #                       (default: the forgather-state volume; '' = none).
 #   --hf-cache [PATH]   Share a host HuggingFace cache
@@ -97,7 +101,7 @@ lib_load_config
 # it set and stop the backends from re-reading it, so that options
 # parsed below override it whatever assignment style the file uses.
 SETTINGS=(IMAGE NAME GPUS NETWORK HOST_BIND EXTRA_PORTS EXTRA_MOUNTS PORT
-    HF_CACHE_HOST STATE_VOLUME CLUSTER CLUSTER_ADDRESS NO_AUTH TLS_INIT DEV)
+    HF_CACHE_HOST STATE_VOLUME CLUSTER CLUSTER_ADDRESS NO_AUTH INSECURE TLS_INIT DEV)
 export "${SETTINGS[@]}"
 export FORGATHER_DOCKER_CONFIG=/dev/null
 
@@ -193,7 +197,7 @@ parse_create_opts() {
                     shift
                 fi
                 ;;
-            --no-auth | --tls-init)
+            --no-auth | --tls-init | --insecure)
                 [[ "${has_val}" == 0 ]] || die "${opt} takes no value"
                 ;;
         esac
@@ -228,7 +232,7 @@ parse_create_opts() {
                 EXTRA_MOUNTS="${EXTRA_MOUNTS:+${EXTRA_MOUNTS} }-v ${src}:${dst}"
                 ;;
             --server-port | --cluster | --cluster-address | --no-auth | \
-                --tls-init | --state-volume | --hf-cache | --dev)
+                --tls-init | --insecure | --state-volume | --hf-cache | --dev)
                 [[ "${FLAVOR}" == runtime ]] \
                     || die "${opt} applies to the runtime image (./fgd --runtime ...); the dev image's server is configured in its config file"
                 case "${opt}" in
@@ -237,6 +241,7 @@ parse_create_opts() {
                     --cluster-address) CLUSTER_ADDRESS="${val}" ;;
                     --no-auth) NO_AUTH=1 ;;
                     --tls-init) TLS_INIT=1 ;;
+                    --insecure) INSECURE=1 ;;
                     --state-volume)
                         # A path (anything with a slash) is a bind mount;
                         # a bare word names a docker volume.

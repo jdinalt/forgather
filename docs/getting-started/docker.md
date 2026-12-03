@@ -49,9 +49,16 @@ venv is on `PATH`, GPUs are visible), and `./fgd server stop` /
 For the runtime image, add `--runtime`:
 
 ```bash
-./fgd --runtime build    # build forgather:latest
-./fgd --runtime server   # start the container (the server is its main process); prints the URL
+./fgd --runtime build               # build forgather:latest
+./fgd --runtime server --tls-init   # start the container (the server is its main process); prints the URL
 ```
+
+The runtime container's server listens on `0.0.0.0`, which the server
+refuses without TLS. The first start chooses: `--tls-init` serves HTTPS
+with a local CA, `--insecure` serves plaintext HTTP for a protected
+LAN. Without either (and no TLS state already in the state volume) the
+server exits at startup, and `./fgd` shows its log and these two
+options.
 
 The first build of either image pulls ~3 GB of dependencies (PyTorch
 and friends); rebuilds reuse the layer cache.
@@ -320,9 +327,13 @@ docker build -t forgather:offline \
 ### Runtime container settings
 
 The container's command is `forgather server -H 0.0.0.0 -p 8765`
-(the container exits if this returns). When the container is created,
-`./fgd` polls for the auth-token file the server writes and prints a
-clickable token URL; `./fgd --runtime url` prints it again later.
+(the container exits if this returns). The server refuses that bind
+without TLS, so a container needs `--tls-init`, `--insecure`, or TLS
+state already in its state volume (shared with the host, or baked into
+the image — see [TLS](../operations/tls.md#docker-runtime-image)).
+When the container is created, `./fgd` waits for the server to answer
+and prints a clickable token URL, or, if the server exits, its log and
+the remedy; `./fgd --runtime url` prints the URL again later.
 
 Options of `./fgd --runtime up`, `server` and `recreate`, applied when
 the container is created (as for the dev image; the `docker.env`
@@ -343,6 +354,7 @@ column names the matching [persistent override](#persistent-overrides)):
 | `--cluster NAME` | `CLUSTER` | _unset_ | Start the server with `--cluster NAME`. **Use with `--network host`** — bridge networking breaks mDNS discovery; a warning is printed otherwise. |
 | `--cluster-address IP` | `CLUSTER_ADDRESS` | _unset_ | With `--cluster`: the address advertised to peers over mDNS, overriding the auto-detected interface IP. Useful behind NAT or with multiple network interfaces. |
 | `--no-auth` | `NO_AUTH=1` | _off_ | Start the server with `--no-auth` (no bearer-token gate). **Trusted-LAN only** — any host on the network can hit the API. Used by the multi-node smoke test to avoid token-fetching across N containers. |
+| `--insecure` | `INSECURE=1` | _off_ | Start the server with `--insecure`: plaintext HTTP on its `0.0.0.0` bind. **Protected-LAN only** — the token and all traffic cross the network in cleartext. The alternative to `--tls-init` for a container without TLS state. |
 | `--tls-init` | `TLS_INIT=1` | _off_ | Run `forgather tls init` in the container on first start (a no-op if TLS state is already in the state volume). One-shot HTTPS bring-up. Full reference: [TLS](../operations/tls.md#docker-runtime-image). |
 | `--dev [PATH]` | `DEV` | _off_ | DEBUG ONLY. Mount this clone (or `PATH`) over `/opt/forgather/repo`; a prominent warning is printed at container create. See [`--dev`](#testing-fixes-without-rebuilding-dev-debug-only) below. |
 
@@ -350,20 +362,22 @@ column names the matching [persistent override](#persistent-overrides)):
 
 ```bash
 # Single-node, default networking:
-./fgd --runtime server                            # create + start; prints token URL
+./fgd --runtime server --tls-init                 # create + start (HTTPS); prints token URL
+./fgd --runtime server --insecure                 # ... or plaintext, on a protected LAN
 ./fgd --runtime status                            # state probe
 ./fgd --runtime url                               # print the URL again
 ./fgd --runtime shell                             # diagnostic shell
 ./fgd --runtime recreate                          # roll forward to a new image
 ./fgd --runtime logs                              # follow server logs
 
-# Multi-node:
-./fgd --runtime server --network host --cluster lab
-./fgd --runtime server --network host --cluster lab \
+# Multi-node (each node also needs TLS state or --insecure; see the
+# TLS guide for sharing one CA across nodes):
+./fgd --runtime server --network host --cluster lab --insecure
+./fgd --runtime server --network host --cluster lab --insecure \
     --cluster-address 192.168.1.27
 
 # Trusted-LAN testing without a token gate:
-./fgd --runtime server --network host --no-auth
+./fgd --runtime server --network host --no-auth --insecure
 
 # Share state with the dev image (same auth token, queue, configs):
 ./fgd --runtime server --state-volume $HOME/.config/forgather
@@ -372,10 +386,10 @@ column names the matching [persistent override](#persistent-overrides)):
 ./fgd --runtime recreate --dev /home/me/forgather-fork
 
 # Custom port + LAN exposure:
-./fgd --runtime server --server-port 8888 --bind 0.0.0.0
+./fgd --runtime server --server-port 8888 --bind 0.0.0.0 --tls-init
 
 # Versioned release image:
-./fgd --runtime server --image ghcr.io/jdinalt/forgather:1.2.0
+./fgd --runtime server --image ghcr.io/jdinalt/forgather:1.2.0 --tls-init
 ```
 
 ### Persistent overrides
@@ -847,14 +861,14 @@ Two options compose the cluster CMD:
 
 ```bash
 # Single-node (default — bridge with port forward):
-./fgd --runtime server
+./fgd --runtime server --tls-init
 
 # Cluster mode — mDNS multicast needs host networking:
-./fgd --runtime server --network host --cluster lab
+./fgd --runtime server --network host --cluster lab --insecure
 
 # Cluster with explicit advertised address (useful inside a
 # container without --network host, or behind NAT):
-./fgd --runtime server --network host --cluster lab \
+./fgd --runtime server --network host --cluster lab --insecure \
     --cluster-address 192.168.1.27
 ```
 
