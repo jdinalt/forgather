@@ -72,6 +72,18 @@ def _walk_routes(routes):
                     # Inner paths are relative to the mount; prefix.
                     inner_path, inner_kind, inner_obj = inner
                     yield (path.rstrip("/") + inner_path, inner_kind, inner_obj)
+        elif hasattr(r, "original_router") and hasattr(r, "include_context"):
+            # FastAPI >= 0.16x keeps ``include_router`` lazy: the parent
+            # holds an ``_IncludedRouter`` wrapper whose routes are the
+            # included router's own (un-prefixed) routes. Recurse with
+            # the include prefix applied. Older FastAPI copied prefixed
+            # routes onto the parent directly, which the branches below
+            # already handle.
+            prefix = getattr(r.include_context, "prefix", "") or ""
+            for inner_path, inner_kind, inner_obj in _walk_routes(
+                r.original_router.routes
+            ):
+                yield (prefix.rstrip("/") + inner_path, inner_kind, inner_obj)
         elif isinstance(r, (APIWebSocketRoute, WebSocketRoute)):
             yield (r.path, "websocket", r)
         elif isinstance(r, (APIRoute, StarletteRoute)):
