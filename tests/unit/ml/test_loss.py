@@ -253,11 +253,14 @@ class TestChunkedLossMemoryEfficiency(unittest.TestCase):
         loss_standard = standard_loss(logits.clone(), labels)
         loss_chunked = chunked_loss(logits.clone(), labels)
 
-        # Verify they match (with tolerance for bfloat16)
-        self.assertAlmostEqual(
-            loss_standard.item(),
-            loss_chunked.item(),
-            places=3,
+        # Verify they match. Both losses are bf16 scalars (~12 here, where one
+        # bf16 ulp is 0.0625), so differing rounding legitimately moves them
+        # by an ulp; compare relatively rather than to fixed decimal places.
+        torch.testing.assert_close(
+            loss_chunked.float(),
+            loss_standard.float(),
+            rtol=1e-2,
+            atol=0.0,
             msg=f"Losses should match: standard={loss_standard.item():.6f}, chunked={loss_chunked.item():.6f}",
         )
 
