@@ -258,22 +258,6 @@ RUN --mount=type=cache,target=/root/.cache/uv,uid=${USER_UID},gid=${USER_GID},sh
     && uv pip install --python ${VENV_DIR}/bin/python \
         "cut-cross-entropy @ git+https://github.com/apple/ml-cross-entropy.git@b7a02791b234e187b524fb1dba6a812d521b203a"
 
-# mslk: torchao's int4 kernels (Int4Tensor / int4-weight-only quantization
-# raise "Requires mslk >= 1.0.0" without it). CUDA variant only; wheels are
-# on the PyTorch index, not PyPI. Exact pin: mslk is a compiled extension
-# built against a specific torch ABI -- 1.1.x needs a newer torch than 2.10
-# -- and torchao loads it whenever it is installed, so a mismatched build
-# breaks every training run, not just int4. Move it together with torch.
-# It cannot be imported at build time (it needs libcuda.so.1 from the host
-# driver); tests/unit/ml/test_mslk_abi.py checks that it loads instead.
-RUN --mount=type=cache,target=/root/.cache/uv,uid=${USER_UID},gid=${USER_GID},sharing=locked \
-    export UV_CACHE_DIR=/root/.cache/uv \
-    && if [ "${TORCH_VARIANT}" = "cuda" ]; then \
-        uv pip install --python ${VENV_DIR}/bin/python --no-deps \
-            --index-url https://download.pytorch.org/whl/cu128 \
-            "mslk==1.0.0+cu128"; \
-    fi
-
 # Switch back to root for the system-wide /etc/profile.d edits and
 # the entrypoint COPY into /usr/local/bin.
 USER root
