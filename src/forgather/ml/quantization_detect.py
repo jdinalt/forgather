@@ -12,7 +12,8 @@ Detection is two-tier:
 2. The saved state_dict contains torchao tensor subclasses. We reconstruct
    the base config from the subclass type and its attributes. v1 supports
    :data:`IntxUnpackedToInt8Tensor` (``int8-dynamic-act-int4-weight``) and
-   :data:`Int4Tensor` (``int4-weight-only``); the ``float8`` recipe is
+   :data:`Int4TilePackedTo4dTensor` (``int4-weight-only``; torchao's
+   ``plain``-packed :data:`Int4Tensor` is also recognised); the ``float8`` recipe is
    only available via the config.json hint (saving its tensor subclass
    for state_dict-only reload would need SM ≥8.9 hardware at finalize
    time, which we can't test on common GPUs).
@@ -54,9 +55,37 @@ def install_torchao_quantization(module, base_config) -> None:
     from torchao.quantization import quantize_
     from torchao.quantization.qat import QATConfig
 
+    from forgather.ml.qat_recipes import qat_prepare_config, requires_cuda_bf16
+
+    if requires_cuda_bf16(base_config):
+        _check_cuda_bf16_linears(module)
+
     _register_torchao_safe_globals()
-    quantize_(module, QATConfig(base_config, step="prepare"))
+    quantize_(module, QATConfig(qat_prepare_config(base_config), step="prepare"))
     quantize_(module, QATConfig(base_config, step="convert"))
+
+
+def _check_cuda_bf16_linears(module) -> None:
+    """Raise if any nn.Linear weight is not bf16 on CUDA.
+
+    int4-weight-only (tile_packed_to_4d) packs weights for torch's CUDA
+    tinygemm kernel, which accepts only bf16 and has no CPU implementation.
+    Fail here with an actionable message rather than deep inside torchao.
+    """
+    import torch
+
+    for name, m in module.named_modules():
+        if not isinstance(m, torch.nn.Linear):
+            continue
+        w = m.weight
+        if w.device.type != "cuda" or w.dtype != torch.bfloat16:
+            raise ValueError(
+                "int4-weight-only quantization needs the model in bfloat16 on "
+                "a CUDA GPU with compute capability 8.0+ (it uses torch's "
+                f"tinygemm int4 kernel); {name!r} has dtype {w.dtype} on "
+                f"{w.device}. Construct/load the model with dtype bfloat16 "
+                "on a CUDA device."
+            )
 
 
 _TORCHAO_SAFE_GLOBALS_REGISTERED = False
@@ -182,13 +211,21 @@ def _base_config_from_tensor(t):
             weight_granularity=PerGroup(group_size=int(group_size)),
         )
 
-    if cls_name == "Int4Tensor":
-        # int4-weight-only: group_size is dim-1 of block_size.
+    if cls_name in ("Int4TilePackedTo4dTensor", "Int4Tensor"):
+        # int4-weight-only: group_size is dim-1 of block_size. Forgather's
+        # recipe uses tile_packed_to_4d; Int4Tensor is torchao's "plain"
+        # packing (needs the mslk kernel package to run).
         from torchao.quantization import Int4WeightOnlyConfig
 
         block = getattr(t, "block_size", None)
         group_size = block[1] if block is not None and len(block) == 2 else 128
-        return Int4WeightOnlyConfig(group_size=int(group_size))
+        if cls_name == "Int4TilePackedTo4dTensor":
+            packing = "tile_packed_to_4d"
+        else:
+            packing = "plain"
+        return Int4WeightOnlyConfig(
+            group_size=int(group_size), int4_packing_format=packing
+        )
 
     return None
 

@@ -51,7 +51,15 @@ def recipe_to_base_config(recipe: str):
             weight_granularity=PerGroup(group_size=32),
         )
     if recipe == "int4-weight-only":
-        return Int4WeightOnlyConfig(group_size=128)
+        # tile_packed_to_4d = torch's built-in tinygemm int4 kernel
+        # (_weight_int4pack_mm): runs on CUDA Ampere and newer with no extra
+        # dependency. torchao's default "plain" packing needs the mslk
+        # kernel package, whose int4 matmul only runs on the exact
+        # architectures it is compiled for (9.0a/10.0a/12.0a), not on
+        # Ampere or the DGX Spark's SM 12.1. Neither packing runs on CPU.
+        return Int4WeightOnlyConfig(
+            group_size=128, int4_packing_format="tile_packed_to_4d"
+        )
     if recipe == "float8-dynamic-act-float8-weight":
         return Float8DynamicActivationFloat8WeightConfig()
     # `float8-dynamic-act-int4-weight` is intentionally not exposed in v1:
@@ -62,3 +70,41 @@ def recipe_to_base_config(recipe: str):
     raise ValueError(
         f"Unknown QAT recipe: {recipe!r}. Valid recipes: {QAT_RECIPES}"
     )
+
+
+def _is_tile_packed_int4(base_config) -> bool:
+    from torchao.quantization import Int4WeightOnlyConfig
+
+    if not isinstance(base_config, Int4WeightOnlyConfig):
+        return False
+    fmt = base_config.int4_packing_format
+    return str(getattr(fmt, "value", fmt)) == "tile_packed_to_4d"
+
+
+def qat_prepare_config(base_config):
+    """Return the config for ``QATConfig(..., step="prepare")``.
+
+    torchao's QAT fake quantizer accepts only the ``plain`` and
+    ``preshuffled`` int4 packings, so a ``tile_packed_to_4d``
+    Int4WeightOnlyConfig is prepared with the equivalent ``plain`` config.
+    Both use the same asymmetric per-group min/max scheme; the real
+    tile-packed weights differ only in storing scales and zero points in
+    bf16 (about 3% of weights land on an adjacent int4 level). The convert
+    step must still use ``base_config`` itself. Other configs are returned
+    unchanged.
+    """
+    if _is_tile_packed_int4(base_config):
+        import dataclasses
+
+        return dataclasses.replace(base_config, int4_packing_format="plain")
+    return base_config
+
+
+def requires_cuda_bf16(base_config) -> bool:
+    """True if converting to ``base_config`` needs bf16 weights on a CUDA GPU.
+
+    ``tile_packed_to_4d`` int4 packs weights for torch's CUDA tinygemm
+    kernel: it has no CPU implementation, needs compute capability 8.0+,
+    and accepts only bf16 weights.
+    """
+    return _is_tile_packed_int4(base_config)

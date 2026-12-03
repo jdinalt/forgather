@@ -1127,11 +1127,15 @@ class Trainer(BaseTrainer[TTrainingArguments], Generic[TTrainingArguments]):
         from torchao.quantization import quantize_
         from torchao.quantization.qat import FakeQuantizedLinear, QATConfig
 
-        from forgather.ml.qat_recipes import recipe_to_base_config
+        from forgather.ml.qat_recipes import (
+            qat_prepare_config,
+            recipe_to_base_config,
+        )
 
         assert self.args.qat_recipe is not None
         base_config = recipe_to_base_config(self.args.qat_recipe)
-        quantize_(model, QATConfig(base_config, step="prepare"))
+        prepare_config = qat_prepare_config(base_config)
+        quantize_(model, QATConfig(prepare_config, step="prepare"))
 
         converted = sum(
             1 for m in model.modules() if isinstance(m, FakeQuantizedLinear)

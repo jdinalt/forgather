@@ -26,8 +26,11 @@ source weights were shaped under fake-quant noise during training. See
 
 ## Requirements
 
-- **GPU**: any CUDA GPU (or CPU). QAT runs in full precision; the fake
-  quantizers are pure PyTorch math with no hardware gating.
+- **GPU**: any CUDA GPU (or CPU) for QAT training. QAT runs in full
+  precision; the fake quantizers are pure PyTorch math with no hardware
+  gating. Running an `int4-weight-only` model (and quantizing to it with
+  `forgather finalize --quantize`) needs a CUDA GPU with compute capability
+  8.0 or newer (Ampere+); see [Tradeoffs in detail](#tradeoffs-in-detail).
 - **torchao**: `>=0.16.0`. Bundled in the Forgather Docker images.
 
 ## Quick Start
@@ -57,7 +60,7 @@ so the trainer rejects the combination at startup.
 | Recipe | Activations | Weights | torchao base config |
 |--------|-------------|---------|---------------------|
 | `int8-dynamic-act-int4-weight` | int8 per-token dynamic | int4 per-group (group_size=32) | `Int8DynamicActivationIntxWeightConfig` |
-| `int4-weight-only` | full precision | int4 per-group (group_size=128) | `Int4WeightOnlyConfig` |
+| `int4-weight-only` | full precision | int4 per-group (group_size=128) | `Int4WeightOnlyConfig` (`tile_packed_to_4d` packing) |
 | `float8-dynamic-act-float8-weight` | float8 per-row dynamic | float8 per-row | `Float8DynamicActivationFloat8WeightConfig` |
 
 `float8-dynamic-act-int4-weight` is *not* exposed in v1 — torchao gates its
@@ -92,15 +95,29 @@ that matters most.
 | Recipe | Weight bits | Activation bits | Storage vs bf16 | Compute path | Hardware floor | Typical accuracy cost |
 |--------|-------------|-----------------|-----------------|--------------|----------------|----------------------|
 | `int8-dynamic-act-int4-weight` | 4 | 8 (dynamic) | ~4× smaller | int8 matmul (where available); else dequant + bf16 | any CUDA / CPU | small-to-moderate; QAT closes most of it |
-| `int4-weight-only` | 4 | bf16 (unchanged) | ~4× smaller | weight dequant → bf16 matmul | any CUDA / CPU | small; matmul stays at bf16 precision |
+| `int4-weight-only` | 4 | bf16 (unchanged) | ~4× smaller | tinygemm int4 matmul (`_weight_int4pack_mm`) | CUDA SM 8.0+ (Ampere, Ada, Hopper, Blackwell); not CPU | small; matmul stays at bf16 precision |
 | `float8-dynamic-act-float8-weight` | 8 | 8 (dynamic) | ~2× smaller | native fp8 matmul on SM 8.9+; emulated below | SM 8.9+ (Ada, Hopper, Blackwell) for speed | near-zero on supported HW |
 
 Important nuances:
 
 - **`int4-weight-only` keeps the matmul in bf16.** It only quantizes the
   *storage* — weights are dequantized to bf16 in the matmul. That makes
-  it the safest "I want a smaller model, not a slower one" choice for
-  memory-bound regimes. It won't speed up compute-bound regimes.
+  it the safest "I want a smaller model" choice for memory-bound regimes.
+  Speed depends on how many tokens go through each matmul: the tinygemm
+  kernel is fast for single-stream decode (on an RTX 3090, up to ~2.4x
+  faster than bf16 on large MLP layers at 1-8 tokens), but slower than
+  bf16 from about 32 tokens up (3-4.5x slower at prefill/batch sizes). Use
+  it for memory footprint and small-batch generation, not throughput.
+- **`int4-weight-only` uses the `tile_packed_to_4d` packing**, which runs
+  on torch's built-in tinygemm kernel. torchao's default `plain` packing
+  needs the separate `mslk` kernel package, whose int4 matmul only runs on
+  the exact architectures it is compiled for (SM 9.0a, 10.0a, 12.0a), so
+  it fails on Ampere and on the DGX Spark (SM 12.1). torchao's QAT
+  fake-quantizer only accepts the `plain` format, so the prepare step
+  (training-time fake quantization) uses `plain` and convert uses
+  `tile_packed_to_4d`. Both use the same asymmetric per-group min/max
+  scheme; they differ only in that tinygemm stores scales and zero points
+  in bf16, which moves about 3% of weights to an adjacent int4 level.
 - **`int8-dynamic-act-int4-weight` quantizes both sides.** Its win is
   storage *and* (on hardware with int8 mma kernels) compute. Its risk is
   the int8 activation path: dynamic per-token scaling is fairly robust,
