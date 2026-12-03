@@ -33,7 +33,7 @@ model_type = "{{ model_type }}"
 
 class DynamicCausalLMConfig(PretrainedConfig):
     model_type = model_type
-    keys_to_ignore_at_inference = ["past_key_values"]
+    keys_to_ignore_at_inference = ["past_key_values", "cache"]
     use_cache = {{ use_cache | default(True) }}
     base_model_tp_plan = {{ base_model_tp_plan | default(None) }}
     base_model_pp_plan = {{ base_model_pp_plan | default(None) }}
@@ -295,6 +295,13 @@ class DynamicCasualLM(GenerationMixin, PreTrainedModel):
         # TODO: Allow the default to be True, then uncomment
         # if return_dict is None:
         #    return_dict = getattr(self.config, "return_dict", None)
+
+        # Newer transformers renamed the KV-cache kwarg to `cache` (generate()
+        # passes it under that name). Without this alias it falls into **kwargs
+        # unused, so each decode step runs cache-less on just the new token.
+        cache = kwargs.pop("cache", None)
+        if past_key_values is None:
+            past_key_values = cache
 
         outputs: BaseModelOutputWithPast = self.causal_lm(
             input_ids=input_ids,
