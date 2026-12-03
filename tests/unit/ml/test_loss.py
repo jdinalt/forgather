@@ -7,11 +7,17 @@ while using less memory for large vocabulary models.
 """
 
 import unittest
+from pathlib import Path
 
 import torch
 from torch import FloatTensor, LongTensor
 
 from forgather.ml.loss import CausalLoss, ChunkedCausalLoss
+
+# modelsrc/transformer is not a package; its modules are imported by path.
+_MODELSRC_TRANSFORMER = str(
+    Path(__file__).resolve().parents[3] / "modelsrc" / "transformer"
+)
 
 
 class TestCausalLoss(unittest.TestCase):
@@ -504,7 +510,7 @@ class TestSoftcappedLoss(unittest.TestCase):
     def _make_softcapped(self, hidden_dim, vocab_size, softcap):
         import sys
 
-        sys.path.insert(0, "/home/dinalt/code/forgather/modelsrc/transformer")
+        sys.path.insert(0, _MODELSRC_TRANSFORMER)
         from softcapped_linear import SoftcappedLinear
 
         lm_head = SoftcappedLinear(
@@ -542,7 +548,7 @@ class TestSoftcappedLoss(unittest.TestCase):
         """With softcap=None, SoftcappedLinear output must match nn.Linear exactly."""
         import sys
 
-        sys.path.insert(0, "/home/dinalt/code/forgather/modelsrc/transformer")
+        sys.path.insert(0, _MODELSRC_TRANSFORMER)
         from softcapped_linear import SoftcappedLinear
 
         torch.manual_seed(1)
@@ -558,7 +564,7 @@ class TestSoftcappedLoss(unittest.TestCase):
         """With softcap set, output must equal softcap * tanh(raw / softcap)."""
         import sys
 
-        sys.path.insert(0, "/home/dinalt/code/forgather/modelsrc/transformer")
+        sys.path.insert(0, _MODELSRC_TRANSFORMER)
         from softcapped_linear import SoftcappedLinear
 
         capped = SoftcappedLinear(16, 32, bias=False, softcap=self.SOFTCAP).to(
