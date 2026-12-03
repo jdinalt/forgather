@@ -35,7 +35,7 @@ except ImportError:
     linear_cross_entropy = None
     print("Note: cut-cross-entropy not installed. Install with:")
     print(
-        '  pip install "cut-cross-entropy @ git+https://github.com/apple/ml-cross-entropy.git@b7a02791"'
+        '  pip install "cut-cross-entropy @ git+https://github.com/apple/ml-cross-entropy.git@b7a02791b234e187b524fb1dba6a812d521b203a"'
     )
     print()
 

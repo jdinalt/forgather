@@ -432,7 +432,7 @@ class LinearCrossEntropyLoss:
                             "with %s weights). Training may exhibit lm_head spectral "
                             "norm explosion. Install from source:\n"
                             '  pip install "cut-cross-entropy @ '
-                            'git+https://github.com/apple/ml-cross-entropy.git@b7a02791"',
+                            'git+https://github.com/apple/ml-cross-entropy.git@b7a02791b234e187b524fb1dba6a812d521b203a"',
                             self.weight.dtype,
                         )
 
@@ -444,7 +444,7 @@ class LinearCrossEntropyLoss:
             except ImportError as e:
                 raise ImportError(
                     "cut-cross-entropy not installed. Install with:\n"
-                    '  pip install "cut-cross-entropy @ git+https://github.com/apple/ml-cross-entropy.git@b7a02791"'
+                    '  pip install "cut-cross-entropy @ git+https://github.com/apple/ml-cross-entropy.git@b7a02791b234e187b524fb1dba6a812d521b203a"'
                 ) from e
 
         elif impl == "liger":
