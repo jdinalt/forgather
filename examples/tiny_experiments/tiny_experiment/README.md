@@ -10,7 +10,6 @@ the base project templates work correctly.
 |--------|---------------|-------------|
 | `default.yaml` | `projects/tiny.yaml` | Default tiny project settings |
 | `v2.yaml` | `projects/tinyv2.yaml` | Updated tiny project template |
-| `v2_packed.yaml` | `projects/tinyv2_packed.yaml` | Updated template with sequence packing |
 | `small.yaml` | `projects/small.yaml` | Slightly larger model and dataset |
 
 ## Usage
