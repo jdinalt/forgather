@@ -846,6 +846,55 @@ async def dataset_inventory() -> ClusterDatasetInventoryResponse:
     return ClusterDatasetInventoryResponse(is_master=False)
 
 
+class DatasetRoutingResponse(BaseModel):
+    """Whether cluster ``auto`` dataset routing has anything to route to.
+
+    ``has_servers``: ``True`` if any dataset_server is configured in the
+    cluster (healthy or not), ``False`` if confirmed none, ``None`` if
+    unknown (cluster inactive, no master reachable, or the master
+    hasn't finished its first collect pass). ``detail`` is a
+    human-readable hint when ``has_servers`` is ``False``.
+    """
+
+    has_servers: Optional[bool] = None
+    detail: str = ""
+
+
+@router.get("/dataset_routing", response_model=DatasetRoutingResponse)
+async def dataset_routing() -> DatasetRoutingResponse:
+    """Should a submit default to ``auto`` or ``local``?
+
+    The webui submit dialogs and ``forgather submit`` call this to pick
+    their default dataset source: ``auto`` only when ``has_servers`` is
+    not ``False``. Submitting ``auto`` explicitly while it is ``False``
+    is rejected at enqueue (see ``dataset_source._check_auto_routable``).
+    """
+    if not cluster.is_active():
+        return DatasetRoutingResponse(has_servers=None)
+    has = cluster_dataset_inventory.cluster_has_dataset_servers()
+    if has is None and not _self_is_master():
+        # Only the master holds the cluster-wide view; this node has
+        # no servers of its own. Ask the master.
+        master = _master_member()
+        if master is not None:
+            url = _peer_url(master, "/api/cluster/dataset_routing")
+            try:
+                async with _peer_client(timeout=5.0) as client:
+                    r = await client.get(url)
+                if r.status_code == 200:
+                    return DatasetRoutingResponse(**r.json())
+            except (httpx.HTTPError, OSError, ValueError) as e:
+                log.warning("dataset_routing proxy: %s -> %s", master.hostname, e)
+    return DatasetRoutingResponse(
+        has_servers=has,
+        detail=(
+            cluster_dataset_inventory.NO_DATASET_SERVERS_HINT
+            if has is False
+            else ""
+        ),
+    )
+
+
 @router.post("/dataset_servers/refresh", status_code=204)
 async def refresh_dataset_servers() -> Response:
     """Wake the master's collect loop on demand.
@@ -1325,12 +1374,21 @@ async def dataset_router_resolve(
         if not inv.is_warmed_up():
             response.status_code = 503
             response.headers["Retry-After"] = "5"
+            # Still 503 (retry), not 410, even when no server is
+            # configured at all: a job already running must ride out
+            # an empty window rather than die. The detail tells the
+            # operator which case they're in — the resilient client
+            # logs it on every retry.
+            if cluster_dataset_inventory.cluster_has_dataset_servers() is False:
+                detail = cluster_dataset_inventory.NO_DATASET_SERVERS_HINT
+            else:
+                detail = (
+                    "Dataset-server inventory is still warming up "
+                    "(no healthy dataset server seen yet); retry shortly."
+                )
             raise HTTPException(
                 status_code=503,
-                detail=(
-                    "Dataset-server inventory is still warming up; "
-                    "retry shortly."
-                ),
+                detail=detail,
                 headers={"Retry-After": "5"},
             )
         chosen = inv.resolve(dataset_id)

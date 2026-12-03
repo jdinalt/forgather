@@ -56,6 +56,19 @@ logger = logging.getLogger(__name__)
 #: seconds. Unset = retry forever (only operator termination aborts).
 MAX_RETRY_SECONDS_ENV_VAR = "FORGATHER_DATASET_CLIENT_MAX_RETRY_SECONDS"
 
+#: Appended to retry warnings until the first successful load. A job
+#: that has never reached its dataset server is far more likely
+#: misconfigured than suffering an outage — most often a new user who
+#: left the submit dialog's dataset source on a server they never
+#: started. Once a load has succeeded, failures are treated as outages
+#: and logged without the hint.
+_NEVER_CONNECTED_HINT = (
+    ". Hint: no dataset server has been reached yet. If you don't run "
+    "one, resubmit with the dataset source set to 'Local' "
+    "(CLI: --dataset local) to load the dataset in-process; this job "
+    "keeps retrying until a server answers or it is cancelled."
+)
+
 #: Env vars consulted to find the local forgather_server when running
 #: in cluster `auto` routing mode.
 FORGATHER_SERVER_URL_ENV_VAR = "FORGATHER_SERVER_URL"
@@ -380,7 +393,9 @@ class ResilientRemoteBackend(IterableDatasetBackend):
         # router pick. Surfacing it in every retry / abort log line
         # lets operators tell which dataset server is failing when a
         # cluster has several behind the resolver.
-        target = self._base_url or "<unset>"
+        target = self._base_url or (
+            "<auto: cluster router>" if self._resolver else "<unset>"
+        )
         delay = min(30.0, 2.0**attempt)
         if (
             self._max_retry_seconds is not None
@@ -397,12 +412,13 @@ class ResilientRemoteBackend(IterableDatasetBackend):
             raise exc
         logger.warning(
             "dataset_server %s unreachable (%s); retrying in %.1fs "
-            "(attempt %d, elapsed %.0fs)",
+            "(attempt %d, elapsed %.0fs)%s",
             target,
             exc,
             delay,
             attempt + 1,
             elapsed,
+            "" if self._has_ever_loaded else _NEVER_CONNECTED_HINT,
         )
         time.sleep(delay)
         return attempt + 1, elapsed + delay
@@ -516,12 +532,10 @@ def make_cluster_router_resolver(
             with urlopen(req, timeout=timeout, context=ssl_context) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
         except HTTPError as exc:
-            if exc.code in (502, 503, 504):
-                raise DatasetServerUnreachable(
-                    f"router transient HTTP {exc.code}: {exc.reason}"
-                ) from exc
-            # 410 / 401 / 400 etc. — surface verbatim so the operator
-            # sees the actionable error.
+            # The router's ``detail`` says *why* (e.g. "no dataset
+            # servers are configured" vs "still warming up") — surface
+            # it on every status, transient ones included, since the
+            # retry log line is often the only thing the operator sees.
             detail = exc.reason
             try:
                 detail = json.loads(exc.read().decode("utf-8")).get(
@@ -529,6 +543,12 @@ def make_cluster_router_resolver(
                 )
             except Exception:
                 pass
+            if exc.code in (502, 503, 504):
+                raise DatasetServerUnreachable(
+                    f"router transient HTTP {exc.code}: {detail}"
+                ) from exc
+            # 410 / 401 / 400 etc. — surface verbatim so the operator
+            # sees the actionable error.
             raise RuntimeError(
                 f"Cluster router rejected request for {dataset_id!r} "
                 f"({exc.code}): {detail}"

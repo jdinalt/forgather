@@ -374,7 +374,7 @@ Worker launch options (orchestrator path): `--diloco-server <id>` (pin a
 specific param-server; **omitted = the single running server is auto-picked**),
 `--diloco-worker-count N` (auto-named via the server, guaranteed unique),
 `--dataset auto|local|server:<id>` (**defaults** to cluster routing in cluster
-mode, else the in-process loader), `--requested-gpus N` (GPUs per
+mode when the cluster has a dataset server, else the in-process loader), `--requested-gpus N` (GPUs per
 worker — the same flag single-node submit uses), `--priority`. A single
 explicit `--worker-id` is honored; `--diloco-worker-count > 1` requires
 the server (you can't foreground N). Add `--json` to `server` / `submit`
@@ -384,14 +384,15 @@ print what would be submitted without doing it.
 
 **`--dataset` default is mode-aware**, mirroring the webui Submit-job
 modal: when you don't pass `--dataset`, workers default to `auto` (cluster
-routing) if the forgather server is in cluster mode, otherwise `local` (the
-in-process loader). An explicit value always wins — pass `--dataset local`
+routing) if the forgather server is in cluster mode and the cluster has at
+least one dataset server configured, otherwise `local` (the in-process
+loader). An explicit value always wins — pass `--dataset local`
 to force the in-process loader even in cluster mode. Note that `auto` does
-**not** fall back to local: if the cluster has no healthy dataset server for
-the requested dataset, the worker retries (server still warming up / none
-yet) or fails loudly (warmed up, none can serve it) rather than silently
-loading in-process — so a cluster running `auto` must actually have a
-dataset server.
+**not** fall back to local. An explicit `auto` on a cluster with no dataset
+server configured at all is rejected at submit time. Otherwise, if no
+healthy dataset server can serve the requested dataset, the worker retries
+(server still warming up, or temporarily down) or fails loudly (warmed up,
+none can serve it) rather than silently loading in-process.
 
 `--resume-workers` is a distinct mode: it re-launches every *stopped*
 worker the server's known-worker roster reports (deduped on the pipeline

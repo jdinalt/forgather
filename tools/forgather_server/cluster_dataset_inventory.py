@@ -627,6 +627,29 @@ class MasterInventory:
                 "server_count": len(self._servers),
             }
 
+    def has_any_server(self) -> Optional[bool]:
+        """Whether the cluster has *any* dataset_server configured.
+
+        Distinguishes "nobody set one up" (``False``) from "one exists
+        but may be down right now" (``True``) — the two cases need
+        opposite handling: the first should steer the operator to the
+        local loader, the second is a transient outage that ``auto``
+        routing rides out by retrying.
+
+        * ``True`` — the inventory holds at least one server (healthy
+          or not), or a healthy one was observed earlier this tenure.
+        * ``False`` — a collect pass has completed and found none.
+        * ``None`` — unknown: not master, or no collect pass yet.
+        """
+        with self._lock:
+            if self._master_become_ts is None:
+                return None
+            if self._servers or self._ever_observed_healthy:
+                return True
+            if self._last_servers_collect_ts is None:
+                return None
+            return False
+
     def resolve(self, dataset_id: str) -> Optional[MasterServerEntry]:
         """Pick a healthy server for the given ``dataset_id``.
 
@@ -712,6 +735,32 @@ class MasterInventory:
 
 # Module-level singleton — the loops mutate it, the routes read it.
 master_inventory = MasterInventory()
+
+
+def cluster_has_dataset_servers() -> Optional[bool]:
+    """Best local answer to "does ``auto`` routing have anything to
+    route to?" — see :meth:`MasterInventory.has_any_server`.
+
+    This node's own servers (live JobRecords + registry entries) are
+    checked first so a server started a moment ago counts before the
+    master's next collect tick picks it up. On a non-master node with
+    no local servers the answer is ``None`` (unknown) — callers must
+    treat that as "don't block", since only the master holds the
+    cluster-wide view. ``/api/cluster/dataset_routing`` proxies to the
+    master for callers that can afford the round trip.
+    """
+    if local_servers():
+        return True
+    return master_inventory.has_any_server()
+
+
+NO_DATASET_SERVERS_HINT = (
+    "No dataset servers are configured in this cluster, so 'auto' "
+    "(cluster routing) has nothing to route to. Set the dataset source "
+    "to 'Local' in the submit dialog (CLI: --dataset local) to load the "
+    "dataset in-process, or start a dataset server first "
+    "(Datasets -> Servers in the webui, or `forgather dataset-server start`)."
+)
 
 
 # ----- conversion helpers -----

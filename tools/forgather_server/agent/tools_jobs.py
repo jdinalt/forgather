@@ -372,12 +372,18 @@ def _parse_dataset_source(spec: str) -> Optional[Dict[str, Any]]:
 
 def _default_dataset_source() -> str:
     """Mode-aware default for --dataset, matching the CLI / Submit modal:
-    "auto" (cluster routing) when this server is in cluster mode — the normal
-    case, since cluster mode is always on — else "local"."""
+    "auto" (cluster routing) when this server is in cluster mode and the
+    cluster has a dataset server to route to, else "local". A fresh install
+    runs in cluster mode with no dataset server, where "auto" would be
+    rejected at enqueue."""
     try:
-        from .. import cluster
+        from .. import cluster, cluster_dataset_inventory
 
-        if cluster.self_identity() is not None:
+        if (
+            cluster.self_identity() is not None
+            and cluster_dataset_inventory.cluster_has_dataset_servers()
+            is not False
+        ):
             return "auto"
     except Exception:
         log.debug("cluster self-identity probe failed", exc_info=True)
@@ -512,7 +518,8 @@ def _run_train(args: Dict[str, Any]) -> Proposal:
 
     # Dataset source (the CLI's --dataset SOURCE): local = in-process loader;
     # auto = cluster routing; server:<id> = a named dataset server. Omitted ->
-    # the mode-aware default (normally "auto"), matching `forgather submit`.
+    # the mode-aware default (auto when the cluster has a dataset server, else
+    # local), matching `forgather submit`.
     dataset = (args.get("dataset") or "").strip() or _default_dataset_source()
     dataset_source = _parse_dataset_source(dataset)
 
@@ -970,7 +977,8 @@ def register_all(reg: ToolRegistry) -> None:
                 "to the config's nproc_per_node (else 1; 0 = CPU smoke-test); "
                 "priority (default 0) orders the queue; dataset is the data "
                 "source ('auto'|'local'|'server:<id>'), default mode-aware "
-                "(normally 'auto').\n"
+                "('auto' when the cluster has a dataset server, else "
+                "'local').\n"
                 "OVERRIDES: to change config parameters, pass dynamic_args (keyed "
                 "by dest, from inspect_config) — there are many; if unfamiliar, "
                 "READ docs/project-templates/lm-training-projects.md first.\n"
@@ -997,7 +1005,7 @@ def register_all(reg: ToolRegistry) -> None:
                     "config_name": {"type": "string"},
                     "gpus": {"type": "integer", "description": "GPUs to reserve (default: config's nproc_per_node, else 1; 0 = CPU smoke-test)."},
                     "priority": {"type": "integer", "description": "Scheduler priority (default 0; higher dispatches first)."},
-                    "dataset": {"type": "string", "description": "Data source: 'auto' | 'local' | 'server:<id>'. Omit for the mode-aware default (normally 'auto')."},
+                    "dataset": {"type": "string", "description": "Data source: 'auto' | 'local' | 'server:<id>'. Omit for the mode-aware default ('auto' when the cluster has a dataset server, else 'local')."},
                     "dynamic_args": {"type": "object", "description": "Config-specific overrides (from inspect_config's dynamic_args), keyed by dest. See docs/project-templates/lm-training-projects.md."},
                     "members": {"type": "array", "items": {"type": "string"}, "description": "MULTI-NODE: per-node 'HOST:GPUS[:IFACE]'. See docs/guides/multi-node-training.md."},
                     "rdzv_host": {"type": "string", "description": "Multi-node rendezvous host (default: cluster master)."},

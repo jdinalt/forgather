@@ -542,7 +542,7 @@ To use the router from a training job:
 
 ```bash
 FORGATHER_DATASET_SERVER=auto forgather train …                # CLI
-forgather -p <proj> -t <cfg> submit --global --dataset-source auto …
+forgather -p <proj> -t <cfg> submit --global --dataset auto …
 ```
 
 Or pick `Auto (cluster routing)` in any submit modal. The CLI flag
@@ -554,6 +554,32 @@ and the resilient client in
 forgather_server's resolve endpoint on every (re)connect — so a
 peer that dies mid-iteration causes the next attempt to land on a
 different healthy peer with no operator intervention.
+
+**No dataset server configured.** Cluster mode is on by default, but a
+fresh install has no dataset server, so `auto` would have nothing to
+route to. The router can't tell "warming up" from "never configured"
+(both are "no healthy server seen yet") and answers `503` to both, so
+without guards the job would retry forever. Three guards, all keyed on
+`cluster_dataset_inventory.cluster_has_dataset_servers()` — `True` if
+any server is configured cluster-wide (healthy or not, or one was seen
+healthy this master tenure), `False` once a master collect pass has
+confirmed none, `None` when unknown (non-master node with no local
+servers, or before the first collect pass):
+
+- **Defaults.** `GET /api/cluster/dataset_routing` returns
+  `{has_servers, detail}` (non-master nodes proxy to master). The
+  submit modals, `forgather submit` / `train --schedule`, and the
+  agent's `run_train` default to `auto` only when `has_servers` is not
+  `False`; otherwise they default to Local, and the modals disable the
+  Auto option.
+- **Submit-time rejection.** `dataset_source.resolve_to_env` raises
+  (→ HTTP 400) on `kind: "auto"` when cluster mode is off or
+  `has_servers` is `False`. Unknown lets the submit through.
+- **Runtime hint.** When the inventory is confirmed empty the router's
+  503 detail says so (it stays 503, not 410: a running job must ride
+  out an empty window, never fail or fall back mid-run). The resilient
+  client logs the router's detail on each retry, and until its first
+  successful load appends a hint to switch the dataset source to Local.
 
 Diagnostics: `forgather cluster datasets [-v]` prints the deduped
 inventory; `forgather cluster resolve <path>` dry-runs the router;

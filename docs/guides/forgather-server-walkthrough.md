@@ -264,6 +264,14 @@ many GPUs are assigned; if you have more than one GPU, change the **Requested GP
 the number of GPUs to use (the config will adapt — single-GPU training still works, just
 without DDP). Leave the other fields at their defaults and submit.
 
+> **Dataset source.** The dialog's **Dataset source** field should read
+> **Local (in-process loader)**: the training process loads the dataset
+> itself. **Auto (cluster routing)** fetches examples through a separate
+> dataset server instead; it is disabled, marked *(no dataset servers)*,
+> until one is running (**Datasets → Servers**), and becomes the default
+> once one is. If a job ever logs `dataset_server … unreachable;
+> retrying`, this field is the first thing to check.
+
 ![Submit modal with v2.yaml's dynamic args and GPU=2](screenshots/09-submit-modal.png)
 
 Switch to the **Jobs** view (⚙ in the sidebar's Views group). The

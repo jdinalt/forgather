@@ -662,12 +662,17 @@ card so the operator can jump straight to the running endpoint.
 **Dataset-source selector**. Every job type whose subprocess pulls
 training examples (`training`, `eval`, `model`, `dataset`) gains a
 dropdown in its submit modal that picks where the loader fetches
-from: **Local** (the in-process loader, default) or any
-dataset_server the forgather_server knows about (spawned-locally
-JobRecords + URLs registered under *Datasets → Servers → + Add
-server*). The choice persists alongside the other overrides; if the
-saved server has gone away by the time the modal re-opens it snaps
-back to Local. Resolved server-side into `FORGATHER_DATASET_SERVER`
+from: **Local** (the in-process loader), any dataset_server the
+forgather_server knows about (spawned-locally JobRecords + URLs
+registered under *Datasets → Servers → + Add server*), and — in
+cluster mode — **Auto (cluster routing)**. The default is Auto in
+cluster mode when the cluster has at least one dataset server
+configured, and Local otherwise; with no dataset server configured
+(a fresh install) Auto is disabled and labelled *(no dataset
+servers)*, since it would have nothing to route to. The choice
+persists alongside the other overrides; if the saved server has gone
+away (or a saved Auto has nothing to route to) by the time the modal
+re-opens it snaps back to the default. Resolved server-side into `FORGATHER_DATASET_SERVER`
 + `FORGATHER_DATASET_SERVER_TOKEN` env vars and merged into the
 spawn's `extra_env`. Cluster fanout applies the same env vars to
 every peer (the master resolves once and broadcasts).
