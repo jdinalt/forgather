@@ -80,6 +80,7 @@ def install_torchao_quantization(module, base_config) -> None:
 # weights multiplied by a power of two and dividing the stored scales and
 # zero points by it afterwards gives exactly the unclamped min/max
 # quantization (power-of-two scaling is exact in bf16).
+# Remove once torchao fixes the default or exposes eps (issue #247).
 _TINYGEMM_PRESCALE = 2.0**12
 
 
