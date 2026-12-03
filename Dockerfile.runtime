@@ -290,6 +290,23 @@ RUN --mount=type=cache,target=/root/.cache/uv,uid=${USER_UID},gid=${USER_GID},sh
     && uv pip install --python ${VENV_DIR}/bin/python \
         "cut-cross-entropy @ git+https://github.com/apple/ml-cross-entropy.git@b7a02791"
 
+# mslk: torchao's int4 kernels (Int4Tensor / int4-weight-only quantization
+# raise "Requires mslk >= 1.0.0" without it). CUDA variant only; wheels are
+# on the PyTorch index, not PyPI. Exact pin: mslk is a compiled extension
+# built against a specific torch ABI -- 1.1.x needs a newer torch than 2.10
+# -- and torchao loads it whenever it is installed, so a mismatched build
+# breaks every training run, not just int4. Move it together with torch.
+# The import check fails the build on an ABI mismatch.
+RUN --mount=type=cache,target=/root/.cache/uv,uid=${USER_UID},gid=${USER_GID},sharing=locked \
+    export UV_CACHE_DIR=/root/.cache/uv \
+    && umask 0002 \
+    && if [ "${TORCH_VARIANT}" = "cuda" ]; then \
+        uv pip install --python ${VENV_DIR}/bin/python --no-deps \
+            --index-url https://download.pytorch.org/whl/cu128 \
+            "mslk==1.0.0+cu128" \
+        && ${VENV_DIR}/bin/python -c "import mslk"; \
+    fi
+
 # Build the SPA bundle in-image. Output lands at
 # ${REPO_DIR}/tools/forgather_server/webui/dist/ — exactly where
 # tools/forgather_server/app.py looks for it at runtime.
