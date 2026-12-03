@@ -48,11 +48,12 @@ dependencies = [
     # lazily (only when building the index or running a vector search), so it
     # adds no import-time cost; torch is already a dependency, so the marginal
     # install/container weight is small.
-    "sentence-transformers >= 3.0",
+    "sentence-transformers ~= 6.3.0",
     "tqdm ~= 4.65",
     "aiohttp ~= 3.9",
     "torchao ~= 0.16.0",
-    "torchdata ~= 0.11",
+    # StatefulDataLoader is tied to the torch release; move with torch.
+    "torchdata ~= 0.11.0",
     # Used on-disk for sharded checkpoints and on-the-wire for the DiLoCo bulk
     # transport (issue #154). Promoted from a transitive import to an explicit
     # dependency now that the wire path depends on it.
@@ -69,14 +70,18 @@ dependencies = [
     # changes those protocol classes can break inter-node mTLS auth at
     # runtime — pinning lets `pip install` fail loudly instead.
     "uvicorn >= 0.46, < 0.47",
-    "websockets",
-    "fastapi",
+    # Patch releases only for the packages below: FastAPI ships breaking
+    # changes in 0.x minor releases (one broke test_auth_coverage via the lazy
+    # _IncludedRouter), and websockets and the openai/anthropic SDKs remove
+    # APIs across releases.
+    "websockets ~= 17.4.0",
+    "fastapi ~= 0.165.0",
     "httpx",
     "zeroconf",
     "psutil",
     "nvidia-ml-py",
-    "openai",
-    "anthropic",
+    "openai ~= 3.62.2",
+    "anthropic ~= 2.16.0",
     "cryptography",
     "pytest >= 7.0.0",
     "pytest-cov >= 4.0.0",
@@ -84,7 +89,8 @@ dependencies = [
     "black",
     "isort",
     "cut-cross-entropy >= 25.1",
-    "liger-kernel",
+    # liger-kernel tracks transformers and triton internals; patch releases only.
+    "liger-kernel ~= 0.8.5",
     "triton",
     "dacite",
     # Documentation toolchain. Bundled into the base install (rather
@@ -95,6 +101,12 @@ dependencies = [
     "mkdocs >= 1.6",
     "mkdocs-material >= 9.5",
     "mkdocstrings[python] >= 0.25",
+    # docs_build imports griffe directly (signature rendering), so declare it
+    # rather than rely on mkdocstrings-python pulling it in. Both accept patch
+    # releases only: a griffe change already broke rendered signatures once.
+    # griffe is distributed as "griffelib"; the import name is still griffe.
+    "mkdocstrings-python ~= 2.0.11",
+    "griffelib ~= 2.4.1",
     "mkdocs-jupyter >= 0.24",
 ]
 version = "1.2.0"
