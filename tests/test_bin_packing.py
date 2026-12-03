@@ -160,7 +160,7 @@ def test_pack_sequences_optimized_simple():
         Document([8, 9, 10], 3, 2),
     ]
 
-    sequences = pack_sequences_optimized(
+    sequences, document_starts = pack_sequences_optimized(
         documents=documents,
         max_length=10,
         min_len=1,
@@ -172,6 +172,9 @@ def test_pack_sequences_optimized_simple():
     # Should pack into 1 sequence: [1,2,3,4,5,6,7,8,9,10]
     assert len(sequences) == 1
     assert len(sequences[0]) == 10
+    # Longest document first: [4,5,6,7] + [1,2,3] + [8,9,10]
+    assert sequences[0] == [4, 5, 6, 7, 1, 2, 3, 8, 9, 10]
+    assert document_starts == [[0, 4, 7]]
 
 
 def test_pack_sequences_optimized_with_sorting():
@@ -182,7 +185,7 @@ def test_pack_sequences_optimized_with_sorting():
         Document([7, 8], 2, 2),
     ]
 
-    sequences = pack_sequences_optimized(
+    sequences, document_starts = pack_sequences_optimized(
         documents=documents,
         max_length=10,
         min_len=1,
@@ -194,6 +197,7 @@ def test_pack_sequences_optimized_with_sorting():
     # Sorting should pack efficiently: [5] + [2] + [1] = [2,3,4,5,6,7,8,1]
     assert len(sequences) == 1
     assert len(sequences[0]) == 8
+    assert document_starts == [[0, 5, 7]]
 
 
 def test_pack_sequences_optimized_min_len_filter():
@@ -203,7 +207,7 @@ def test_pack_sequences_optimized_min_len_filter():
         Document([3], 1, 1),
     ]
 
-    sequences = pack_sequences_optimized(
+    sequences, document_starts = pack_sequences_optimized(
         documents=documents,
         max_length=10,
         min_len=5,  # Require at least 5 tokens
@@ -214,6 +218,7 @@ def test_pack_sequences_optimized_min_len_filter():
 
     # Total is only 3 tokens, below min_len
     assert len(sequences) == 0
+    assert document_starts == []
 
 
 def test_pack_sequences_optimized_overflow_split():
@@ -222,7 +227,7 @@ def test_pack_sequences_optimized_overflow_split():
         Document([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], 12, 0),
     ]
 
-    sequences = pack_sequences_optimized(
+    sequences, document_starts = pack_sequences_optimized(
         documents=documents,
         max_length=5,
         min_len=1,
@@ -236,6 +241,8 @@ def test_pack_sequences_optimized_overflow_split():
     assert len(sequences[0]) == 5
     assert len(sequences[1]) == 5
     assert len(sequences[2]) == 2
+    # Each chunk of the split document starts its own sequence
+    assert document_starts == [[0], [0], [0]]
 
 
 def test_pack_sequences_optimized_no_overflow_truncate():
@@ -244,7 +251,7 @@ def test_pack_sequences_optimized_no_overflow_truncate():
         Document([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], 12, 0),
     ]
 
-    sequences = pack_sequences_optimized(
+    sequences, document_starts = pack_sequences_optimized(
         documents=documents,
         max_length=5,
         min_len=1,
@@ -257,6 +264,7 @@ def test_pack_sequences_optimized_no_overflow_truncate():
     assert len(sequences) == 1
     assert len(sequences[0]) == 5
     assert sequences[0] == [1, 2, 3, 4, 5]
+    assert document_starts == [[0]]
 
 
 def test_pack_sequences_best_fit_vs_first_fit():
@@ -269,7 +277,7 @@ def test_pack_sequences_best_fit_vs_first_fit():
         Document([4] * 5, 5, 3),  # 5 tokens
     ]
 
-    best_fit_seqs = pack_sequences_optimized(
+    best_fit_seqs, _ = pack_sequences_optimized(
         documents=documents,
         max_length=10,
         min_len=1,
@@ -278,7 +286,7 @@ def test_pack_sequences_best_fit_vs_first_fit():
         strategy="best_fit",
     )
 
-    first_fit_seqs = pack_sequences_optimized(
+    first_fit_seqs, _ = pack_sequences_optimized(
         documents=documents,
         max_length=10,
         min_len=1,
