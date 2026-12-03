@@ -224,6 +224,32 @@ class TestBuilder:
         text = (stub_repo / "docs" / ".built" / "api" / "page.md").read_text()
         assert "def slashy(a, b, /, c, d)" in text
 
+    def test_other_parameters_section_renders_as_param_list(self, stub_repo):
+        # Multi-word section kinds (other_parameters) must be matched by
+        # enum name; their str() value contains a space.
+        (stub_repo / "src" / "pkg" / "mod.py").write_text(textwrap.dedent('''\
+                def knobs(a, **kwargs):
+                    """Turn knobs.
+
+                    Parameters
+                    ----------
+                    a : int
+                        The main knob.
+
+                    Other Parameters
+                    ----------------
+                    fine : float
+                        The fine-tuning knob.
+                    """
+                    return None
+                '''))
+        (stub_repo / "docs" / "api" / "page.md").write_text("::: pkg.mod.knobs\n")
+        build(_docs(stub_repo), repo_root=stub_repo)
+        text = (stub_repo / "docs" / ".built" / "api" / "page.md").read_text()
+        assert "Other Parameters" in text
+        assert "fine" in text and "The fine-tuning knob." in text
+        assert "DocstringParameter" not in text  # not a raw repr fallback
+
     def test_signature_with_trailing_positional_only(self, stub_repo):
         # def f(a, b, /) (all positional-only, no trailing kw params)
         # should still close the run with a trailing slash.
