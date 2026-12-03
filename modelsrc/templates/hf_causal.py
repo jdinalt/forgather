@@ -300,7 +300,12 @@ class DynamicCasualLM(GenerationMixin, PreTrainedModel):
         # passes it under that name). Without this alias it falls into **kwargs
         # unused, so each decode step runs cache-less on just the new token.
         cache = kwargs.pop("cache", None)
-        if past_key_values is None:
+        if cache is not None:
+            if past_key_values is not None and past_key_values is not cache:
+                raise ValueError(
+                    "Pass the KV cache as either `cache` or `past_key_values`, "
+                    "not both with different objects"
+                )
             past_key_values = cache
 
         outputs: BaseModelOutputWithPast = self.causal_lm(
