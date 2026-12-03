@@ -187,6 +187,12 @@ class DynamicCasualLM(GenerationMixin, PreTrainedModel):
         """
         for fqn in self._pp_plan.keys():
             split_fqn = fqn.split('.')
+            # Top-level entries (e.g. "lm_head", from the class-level _pp_plan,
+            # which transformers merges into the instance plan) are already real
+            # attributes; proxying them makes __getattr__ recurse via
+            # get_submodule().
+            if len(split_fqn) == 1:
+                continue
             module_name = split_fqn[-1]
             parent_fqn = ".".join(split_fqn[:-1])
 
