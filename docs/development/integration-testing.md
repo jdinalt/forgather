@@ -23,6 +23,13 @@ pytest tests/integration/ --collect-only -q
 
 All integration tests require at least one CUDA GPU. Tests that require more GPUs than available are skipped automatically.
 
+`lm_callbacks_smoke` trains on fineweb-edu-dedup (`HuggingFaceTB/smollm-corpus`, about 513 GB in the Hugging Face hub cache; log in with `hf auth login` first). On a machine whose Hugging Face *datasets* cache does not yet hold it, the first run spends about 20 minutes generating the Arrow cache and exceeds the spec's 300 s timeout. Warm the cache once by running the config directly, then run the test:
+
+```bash
+forgather -p examples/base_lm_project -t lm_callbacks.yaml train -d 0 \
+    --output-dir /tmp/lm_callbacks_warmup --max-steps 1
+```
+
 ## How It Works
 
 ### Architecture
