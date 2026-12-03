@@ -25,6 +25,13 @@
 #   rm                  Remove the container (stopping it first).
 #   recreate [OPTIONS]  Remove and re-create the container (to change its
 #                       OPTIONS, or to roll forward to a rebuilt image).
+#   tls-init [ARGS...]  Set up TLS (HTTPS) for the server: create a local CA
+#                       and a server certificate, and turn TLS on. Runs
+#                       `forgather tls init ARGS` in the container; the
+#                       certificate covers the auto-detected host names
+#                       and IPs. ARGS: --hostname NAME / --ip IP (extra
+#                       names, repeatable), --force (replace the CA). Then
+#                       restart the server: ./fgd server restart.
 #   status              Container and server state.
 #   help                This text.
 #
@@ -66,6 +73,16 @@
 #
 # Quick start:
 #   ./fgd build && ./fgd server     # then open the printed URL
+#
+# The server listens on 127.0.0.1:8765 over HTTP by default (dev image,
+# host networking: reachable from this machine only). To reach it from
+# other machines over HTTPS:
+#   ./fgd tls-init                  # once
+#   # set `host: 0.0.0.0` under `args:` in
+#   # ~/.config/forgather/server/server_config.yaml, then
+#   ./fgd server restart
+# Browsers warn about the local CA until it is trusted; see
+# `./fgd exec forgather tls trust-system`.
 
 set -euo pipefail
 
@@ -306,8 +323,9 @@ url_host() {
 }
 
 server_scheme() {
-    if [[ -f "${CONFIG_DIR}/tls/config.yaml" && -f "${CONFIG_DIR}/tls/server.crt" ]] \
-        && grep -q "enabled: true" "${CONFIG_DIR}/tls/config.yaml"; then
+    local tls_dir="${FORGATHER_TLS_DIR:-${CONFIG_DIR}/tls}"
+    if [[ -f "${tls_dir}/config.yaml" && -f "${tls_dir}/server.crt" ]] \
+        && grep -q "enabled: true" "${tls_dir}/config.yaml"; then
         echo https
     else
         echo http
@@ -551,6 +569,40 @@ case "${CMD}" in
             restart) dev_server_stop; dev_server_start "${SERVER_ARGS[@]}" ;;
             status) dev_server_status ;;
         esac
+        ;;
+    tls-init)
+        # The certificate's auto-detected names are the container's. With
+        # host networking those are this machine's; under bridge
+        # networking add this machine's name so browsers here match it.
+        if [[ "${FLAVOR}" == runtime ]]; then
+            "${RUN}" > /dev/null
+        else
+            "${RUN}" --up
+            wait_for_install
+        fi
+        tls_args=()
+        if [[ "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "${NAME}")" == bridge ]]; then
+            tls_args=(--hostname "$(hostname)")
+        fi
+        if [[ "${FLAVOR}" == runtime ]]; then
+            "${RUN}" --exec forgather tls init "${tls_args[@]}" "$@"
+        else
+            docker exec "${NAME}" forgather tls init "${tls_args[@]}" "$@"
+        fi
+        echo
+        if [[ "${FLAVOR}" == runtime ]]; then
+            echo "[fgd] TLS is on. Restart the server to serve HTTPS: ./fgd --runtime server restart"
+        else
+            if dev_server_pid > /dev/null; then
+                echo "[fgd] TLS is on. Restart the server to serve HTTPS: ./fgd server restart"
+            else
+                echo "[fgd] TLS is on. The next ./fgd server serves HTTPS."
+            fi
+            echo "[fgd] To accept connections from other machines, set \`host: 0.0.0.0\` under"
+            echo "[fgd] \`args:\` in ${CONFIG_DIR}/server/server_config.yaml."
+        fi
+        echo "[fgd] Browsers warn about the new CA until it is trusted:"
+        echo "[fgd]   ./fgd exec forgather tls trust-system"
         ;;
     url)
         if [[ "${FLAVOR}" == runtime ]]; then exec "${RUN}" --url; fi

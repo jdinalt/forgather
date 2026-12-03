@@ -183,6 +183,8 @@ immediately. Pause anytime with the ⏸ button in the sidebar header.
 
 If your development box is remote, use SSH local-port forwarding so
 the browser on your laptop can reach the server's localhost ports.
+(Alternatively, serve HTTPS on the network and skip the tunnel — see
+[Reaching a remote host](../guides/forgather-server-walkthrough.md#reaching-a-remote-host).)
 The Forgather server itself listens on **8765**; the services it
 spawns each pick a canonical default port so existing port-forward
 configs keep working without per-host rebinds:

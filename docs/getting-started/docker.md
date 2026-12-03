@@ -86,7 +86,7 @@ runtime image the default; `--dev-image` then selects the dev image.
 | Command | Dev image | Runtime image |
 | - | - | - |
 | `build [ARGS...]` | Build the dev image; ARGS go to the [dev build](#build-the-dev-image). | Build the runtime image; ARGS go to the [runtime build](#build-the-runtime-image). |
-| `server [start] [-- SERVER_ARGS...]` | Create/start the container if needed, run `forgather server` in it in the background, wait until it answers, print its URL. Left alone if already running. With no `SERVER_ARGS` this is exactly `forgather server` run inside the container, configured by its [config file](#configuring-the-dev-image-server); `SERVER_ARGS` override it, mainly for debugging. | Create/start the container (the server is its main process) and print its URL. Server flags are set at creation through env vars (`CLUSTER`, `NO_AUTH`, ...). |
+| `server [start] [-- SERVER_ARGS...]` | Create/start the container if needed, run `forgather server` in it in the background, wait until it answers, print its URL. Left alone if already running. With no `SERVER_ARGS` this is exactly `forgather server` run inside the container, configured by its [config file](#configuring-the-dev-image-server); `SERVER_ARGS` override it, mainly for debugging. | Create/start the container (the server is its main process) and print its URL. Server settings are [container options](#runtime-container-settings) (`--cluster`, `--no-auth`, ...), applied at creation. |
 | `server stop` | Stop the server; the container keeps running. | Stop the container. |
 | `server restart [-- SERVER_ARGS...]` | Stop, then start the server (e.g. to pick up code changes). | Stop and start the container. |
 | `server status` | Is the server running? | Container state. |
@@ -97,7 +97,8 @@ runtime image the default; `--dev-image` then selects the dev image.
 | `up` | Create or start the container without starting a server or a shell. | Create or start the container. |
 | `down` | Stop the container (and the server in it); the filesystem is kept. | Same; the state volume persists. |
 | `rm` | Stop and remove the container. | Same. The state volume is NOT removed — destroy that explicitly with `docker volume rm forgather-state`. |
-| `recreate` | Remove and create the container afresh. Required for creation-time env vars (below) to take effect, and to roll forward to a rebuilt image. | Same. |
+| `recreate` | Remove and create the container afresh. Accepts the [container options](#dev-container-settings); required for a change of options to take effect, and to roll forward to a rebuilt image. | Same. |
+| `tls-init [ARGS...]` | Set up TLS (see [Serving HTTPS](#serving-https)): runs `forgather tls init ARGS` in the container — creates a local CA and a server certificate for the host's auto-detected names and IPs, and turns TLS on. ARGS: `--hostname NAME` / `--ip IP` (extra names, repeatable), `--force` (replace the CA). Takes effect at the next server start. | Same, in the state volume; restart with `./fgd --runtime server restart`. |
 | `status` | Container state, image, network mode, started-at; plus server state. | Container state, image, network mode, started-at. |
 | `help` | Print usage. | |
 
@@ -117,7 +118,7 @@ would on its own command line.
 The dev container is long-lived: its main process is `sleep infinity`,
 so logging out of a shell does not stop it, and a server started with
 `./fgd server` keeps running across shells. A server started by hand
-from `./fgd shell` works as before; `./fgd server` detects a server
+from `./fgd shell` works too; `./fgd server` detects a server
 already answering on its port and leaves it alone, but `server stop`
 only stops servers that `./fgd server` started.
 
@@ -125,10 +126,36 @@ Under bridge networking (`--network bridge`) the dev-image server must
 bind `0.0.0.0` inside the container for the port forward to reach it,
 and `./fgd server` passes `-H 0.0.0.0` unless the server's config file
 (or its arguments) sets a host. The server refuses a non-loopback bind
-without TLS; set up TLS (`./fgd exec forgather tls init`) or opt into
+without TLS; set up TLS (`./fgd tls-init`, below) or opt into
 plaintext explicitly (`insecure: true` in the config file, or
 `./fgd server -- --insecure`).
 The default host networking binds loopback and needs neither.
+
+#### Serving HTTPS
+
+Out of the box the dev-image server listens on `127.0.0.1:8765` over
+HTTP: reachable from a browser on the same machine only. To reach it
+from other machines, serve HTTPS on the network:
+
+```bash
+./fgd tls-init           # once: local CA + server certificate, TLS on
+# in ~/.config/forgather/server/server_config.yaml:
+#   args:
+#     host: 0.0.0.0
+./fgd server restart     # the printed URL is now https://
+```
+
+The certificate covers the names and IPs `forgather tls init` detects
+in the container — this machine's, under the default host networking.
+Under bridge networking `./fgd tls-init` adds this machine's hostname;
+add any other name browsers will use with `--hostname` / `--ip`.
+Browsers warn until they trust the CA; copy
+`~/.config/forgather/tls/ca/ca.crt` (public, no key) to the browser's
+machine and install it — see
+[Trusting the CA from a browser](../operations/tls.md#trusting-the-ca-from-a-browser).
+The [server walkthrough](../guides/forgather-server-walkthrough.md#reaching-a-remote-host)
+covers remote access step by step, including the SSH-tunnel
+alternative.
 
 ### Build the dev image
 

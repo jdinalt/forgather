@@ -40,6 +40,13 @@ forgather dataset-server start --local-only -H 0.0.0.0
 forgather inf server -H 0.0.0.0 -m output_models/my_model
 ```
 
+With the Docker dev image, `./fgd tls-init` runs `forgather tls init`
+in the container (it shares your home directory, so the state lands in
+the same `~/.config/forgather/tls/`); set `host: 0.0.0.0` under `args:`
+in `~/.config/forgather/server/server_config.yaml` and
+`./fgd server restart`. See
+[Docker images](../getting-started/docker.md#serving-https).
+
 `forgather tls init` auto-detects hostnames (`socket.gethostname()`,
 `socket.getfqdn()`) and LAN IPs (psutil), then mints a server cert
 whose Subject Alternative Names cover all of them. Pass extras with
@@ -793,6 +800,18 @@ Three runtime-only patterns (no bake), in order of complexity:
 start (no-op on subsequent starts — the cert is in the named volume
 already). The launcher detects TLS state and prints the
 `https://…?token=…` URL.
+
+For a container that already exists, provision TLS in place and
+restart the server:
+
+```bash
+./fgd --runtime tls-init           # forgather tls init in the container
+./fgd --runtime server restart
+```
+
+Under bridge networking (the runtime default) the container's own
+detected names aren't the ones a browser uses; `./fgd tls-init` adds
+this machine's hostname, and `--hostname` / `--ip` add more.
 
 To trust the container's CA from the host browser:
 
