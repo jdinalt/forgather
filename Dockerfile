@@ -264,14 +264,14 @@ RUN --mount=type=cache,target=/root/.cache/uv,uid=${USER_UID},gid=${USER_GID},sh
 # built against a specific torch ABI -- 1.1.x needs a newer torch than 2.10
 # -- and torchao loads it whenever it is installed, so a mismatched build
 # breaks every training run, not just int4. Move it together with torch.
-# The import check fails the build on an ABI mismatch.
+# It cannot be imported at build time (it needs libcuda.so.1 from the host
+# driver); tests/unit/ml/test_mslk_abi.py checks that it loads instead.
 RUN --mount=type=cache,target=/root/.cache/uv,uid=${USER_UID},gid=${USER_GID},sharing=locked \
     export UV_CACHE_DIR=/root/.cache/uv \
     && if [ "${TORCH_VARIANT}" = "cuda" ]; then \
         uv pip install --python ${VENV_DIR}/bin/python --no-deps \
             --index-url https://download.pytorch.org/whl/cu128 \
-            "mslk==1.0.0+cu128" \
-        && ${VENV_DIR}/bin/python -c "import mslk"; \
+            "mslk==1.0.0+cu128"; \
     fi
 
 # Switch back to root for the system-wide /etc/profile.d edits and
