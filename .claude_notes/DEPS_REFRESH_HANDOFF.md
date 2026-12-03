@@ -3,8 +3,9 @@
 > **DO NOT MERGE THIS FILE TO `dev`.** It is force-added to the
 > `fix/docker-deps-refresh` branch only so the work can be picked up on another
 > machine (`.claude_notes/` is gitignored for a reason). Before opening or
-> merging the PR, remove it: `git rm --cached .claude_notes/DEPS_REFRESH_HANDOFF.md`
-> and commit, or drop the commit that added it.
+> merging the PR, remove it and `.claude_notes/deps_refresh_gen_ppl.py`:
+> `git rm --cached .claude_notes/DEPS_REFRESH_HANDOFF.md .claude_notes/deps_refresh_gen_ppl.py`
+> and commit (or drop the commits that added them).
 
 Last updated 2026-12-02. Branch `fix/docker-deps-refresh`, from `origin/dev` @
 70b5d419. Pushed; no PR yet (ask the user before opening one).
@@ -98,7 +99,7 @@ RecursionError and degraded generation.
    - Watch for: `modelsrc/transformer/causal_mask.py:98` passes `past_key_values`
      to `create_causal_mask`. transformers warns that this is deprecated in favour
      of `cache`, with removal in 5.40.0.
-5. Before the PR: remove this file from the branch (see the top).
+5. Before the PR: remove both notes files from the branch (see the top).
 
 ## Test notes
 
@@ -110,3 +111,86 @@ RecursionError and degraded generation.
   (~7-12 min; run it in the background).
 - Harmless: the torchao SyntaxWarning (invalid escape '\.'), and the transformers
   "`loss_type=None` ... unrecognized" warning.
+
+## For the Claude picking this up on the multi-GPU machine
+
+### Getting started
+
+1. `git fetch origin && git checkout fix/docker-deps-refresh` (tracks
+   `origin/fix/docker-deps-refresh`). Read `CLAUDE.md`, `docker/README.md`, and
+   `docs/development/testing.md`.
+2. Build and enter the dev image: `SKIP_WEBUI_BUILD=1 docker/build -- --progress=plain`,
+   then `NAME=fg-deps-test docker/run`. `docker/run` needs a TTY; from a non-interactive
+   tool, create the container with `NAME=fg-deps-test script -qec "docker/run true" /dev/null`
+   and then use `docker exec fg-deps-test bash -lc '...'`. The repo is bind-mounted at
+   the same path and installed editable (`$FORGATHER_REPO`), so code edits apply live.
+3. Check GPUs with `forgather gpu status`, not `nvidia-smi` (see CLAUDE.md).
+4. For `lm_callbacks_smoke`, the user logs into HF first (`huggingface-cli login`) so
+   fineweb-edu downloads aren't throttled. Confirm disk space with them.
+5. If you change the container venv by hand (e.g. to trial torch 2.15), write down
+   what you changed here: the venv then no longer matches the image or the pins.
+   Rebuild the image after changing pins, and test from the fresh image before
+   committing.
+
+### Full test pass (the main job)
+
+- Unit: `pytest tests/unit -q -p no:cacheprovider -o addopts="" --tb=short -rf`, from
+  the repo root. Some tests insert cwd-relative paths such as `modelsrc/transformer`.
+- Integration, everything: `pytest tests/integration -m integration -q -p
+  no:cacheprovider -o addopts="" --tb=short -rfs` (drop the `-k "not lm_callbacks"`
+  used here). The 2-GPU specs are `base_lm_ddp`, `base_lm_fsdp2`, and `base_lm_pp`
+  (`examples/base_lm_project`, configs `ddp/fsdp2/pp.yaml`). It takes longer than
+  the 10-minute tool timeout, so run it in the background.
+- The single-GPU results to compare against are in "Verification" above.
+
+### Pipeline parallel specifics
+
+- Fix 6 (`3c54d444`) changed how `DynamicCasualLM.v_layers` handles `_pp_plan`.
+  `_pp_plan` exists for pipeline parallel, and that path has never run with the
+  fix. **The `base_lm_pp` spec is the first real test of it.** If PP splitting
+  can't find `lm_head`, or proxies break, look there first.
+- PP code: `src/forgather/ml/trainer/pipeline/` (`pipeline_trainer.py`,
+  `model_splitter.py`, `manual_splitter.py`, `schedule_multi_eval.py`).
+  `_torch_patches.py` monkeypatches private `torch.distributed.pipelining` internals
+  (`_backward.stage_backward_input`, `stage`) for non-tensor kwargs such as
+  flex_attention's BlockMask on zero-bubble schedules. That is the code most likely
+  to break on a torch upgrade, so test a zero-bubble schedule (`ScheduleInterleavedZeroBubble`
+  / `ScheduleZBVZeroBubble`) with flex attention, not only the default PP config.
+- Also see `src/forgather/ml/trainer/torchtitan/validate.py`.
+
+### Torch upgrade trial (deferred item 4)
+
+- Trial in the container without touching pins:
+  `uv pip install --python /opt/forgather/venv/bin/python "torch==2.15.0" "torchvision==0.29.2" "torchao==0.18.0"`
+  (add `"transformers==5.25.1"` to test both). It also pulls the cu13 NVIDIA libs,
+  triton 3.9, huggingface-hub 2.5.0, and `kernels`. To undo it, recreate the
+  container from the image.
+- If 2.15 breaks PP, triage by effort and present options to the user. Fallbacks:
+  2.14.1 (cu126/cu130/cu132 wheels), or 2.12.x/2.13.x (the ~June 2026 rollback target
+  from the original task; cu126/cu129 available). Pair torchvision to torch through
+  its `Requires-Dist: torch` metadata. Keep the pin style: `~= X.Y.Z` for torch,
+  torchvision, and torchao, and `==` for transformers.
+- The user decides whether to adopt an upgrade; present findings, don't just bump.
+
+### Generation A/B harness
+
+`.claude_notes/deps_refresh_gen_ppl.py <model_dir> [n]` loads a forgather checkpoint
+(trust_remote_code), prints the deterministic loss on a fixed text, then generates
+n samples and reports their GPT-2 perplexity. Use it to compare the same checkpoint
+across library versions; the fixed-text loss should match exactly.
+Reference numbers from this machine (a tiny_llama-style model trained here; those
+checkpoints were not transferred, so train your own, e.g.
+`examples/tutorials/tiny_llama`, `train_tiny_llama.yaml`):
+- transformers 5.12.1: GPT-2 ppl median ~51.
+- 5.24.1 before fix 7 (cache dropped): median ~331, which is what broken generation looks like.
+- 5.24.1 with fix 7: median ~46-55, and fixed-text loss 0.80078 on every version.
+
+### Process rules from the user
+
+- One commit per fix, with an explanatory message; commit as you go.
+- Docs ship with the change (CLAUDE.md conventions); run `forgather ls` after any
+  template or config edit.
+- Don't open a PR or merge without asking. The PR targets `dev`; remove the notes
+  files first.
+- Workarounds must not break silently when upstream changes: prefer an explicit pin or a
+  loud failure.
