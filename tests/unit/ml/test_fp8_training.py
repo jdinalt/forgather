@@ -12,6 +12,7 @@ import torch.nn as nn
 
 from forgather.ml.trainer import TrainingArguments
 from forgather.ml.trainer.base_trainer import BaseTrainingArguments
+from tests.utils.cuda_arch import gpu_newer_than_torch_build
 
 requires_fp8 = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9),
@@ -235,13 +236,38 @@ class TestFP8TrainingLoop:
             loss.backward()
             optimizer.step()
 
-    def test_all_recipes_train(self):
-        """Verify all three recipes can complete a training step."""
-        for recipe in ("tensorwise", "rowwise", "rowwise_with_gw_hp"):
-            model = self._make_fp8_model(recipe=recipe)
-            optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
-            optimizer.zero_grad()
-            x = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16)
-            loss = model(x).sum()
-            loss.backward()
-            optimizer.step()
+    @pytest.mark.parametrize(
+        "recipe",
+        [
+            "tensorwise",
+            # rowwise scale rounding (torch.exp2) is JIT-compiled through
+            # NVRTC, which fails on GPUs newer than the torch build, e.g.
+            # the GB10 (SM 12.1) under torch 2.10/cu128. tensorwise uses
+            # cuBLAS (torch._scaled_mm) and is unaffected.
+            pytest.param(
+                "rowwise",
+                marks=pytest.mark.xfail(
+                    bool(gpu_newer_than_torch_build()),
+                    reason=str(gpu_newer_than_torch_build()),
+                    strict=True,
+                ),
+            ),
+            pytest.param(
+                "rowwise_with_gw_hp",
+                marks=pytest.mark.xfail(
+                    bool(gpu_newer_than_torch_build()),
+                    reason=str(gpu_newer_than_torch_build()),
+                    strict=True,
+                ),
+            ),
+        ],
+    )
+    def test_all_recipes_train(self, recipe):
+        """Verify each recipe can complete a training step."""
+        model = self._make_fp8_model(recipe=recipe)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        optimizer.zero_grad()
+        x = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16)
+        loss = model(x).sum()
+        loss.backward()
+        optimizer.step()

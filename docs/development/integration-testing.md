@@ -109,6 +109,7 @@ A spec is a YAML file with the following fields:
 | `gpu_requirement` | int | `1` | Number of GPUs required; test is skipped if fewer are available |
 | `timeout` | int | `300` | Subprocess timeout in seconds |
 | `markers` | list[string] | `["integration"]` | Pytest markers to apply (e.g. `smoke`, `slow`) |
+| `xfail_if` | list[string] | `[]` | Named hardware conditions under which the spec is a known failure. Each condition that holds on the current machine marks the test `xfail(strict=True)`, so it fails loudly ("XPASS(strict)") once the condition stops breaking it. Conditions live in `tests/utils/cuda_arch.py` (`CONDITIONS`); an unknown name is a collection error. Currently: `gpu_newer_than_torch_build` (GPU compute capability above the torch wheel's newest `sm_XY`, e.g. GB10 / SM 12.1 under torch 2.10/cu128). |
 
 ### Inference Section (optional)
 
