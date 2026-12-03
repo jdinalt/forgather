@@ -73,7 +73,30 @@ RecursionError and degraded generation.
   (2-GPU specs).
 - `forgather ls -r` over `examples/`: no PARSE ERRORs after commit 11.
 
-## Remaining work for the multi-GPU machine
+## Verification on the 2x3090 host (2026-12-03, pinned versions)
+
+- Dev image rebuilt from scratch (`docker/build -- --no-cache --pull`, WebUI
+  post-step included): OK. Container needs
+  `EXTRA_MOUNTS="-v /mnt/rust:/mnt/rust"` on this host (repo is a symlink target).
+- Unit: 4253 passed, 16 skipped (FP8 needs SM 8.9; models/tiny dir absent),
+  4 xfailed, 0 failed.
+- Integration (everything): 10 passed incl. `base_lm_ddp`, `base_lm_fsdp2`,
+  `base_lm_pp`. 1 failed: `lm_callbacks_smoke` (final loss 7.4223 > 7.0).
+  - Deterministic (identical on re-run) and bit-identical with transformers
+    5.12.1 swapped in, so NOT caused by this branch. Likely the spec's April
+    threshold predates the packed-dataset rework (#62); the 260-step run ends
+    deep in the 3598-step warmup. Awaiting the user's decision.
+- Zero-bubble PP with flex attention, 2 GPUs, 150 steps, both OK, no tracebacks:
+  `ScheduleInterleavedZeroBubble` (loop stages) and `ScheduleZBVZeroBubble`
+  (v stages); losses 9.445 -> 7.659. `_torch_patches` zero-bubble path active.
+- Runtime image `forgather:deps-refresh` built from scratch from the pushed
+  branch (`FORGATHER_GIT_REF=fix/docker-deps-refresh docker/runtime/build.sh
+  forgather:deps-refresh -- --no-cache --pull`): OK; pinned versions, CUDA on
+  both GPUs, `forgather ls` and the baked WebUI dist present.
+- The vLLM container (`vllm`, restart=unless-stopped) on this host was stopped
+  by the user for testing; restart it with `docker start vllm`.
+
+## Remaining work for the multi-GPU machine (items 1-3 done above)
 
 1. **Multi-GPU tests**: `base_lm_ddp`, `base_lm_fsdp2`, `base_lm_pp` integration
    specs (they skip on 1 GPU). Pipeline parallel matters most to the user.
