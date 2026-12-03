@@ -303,8 +303,10 @@ def test_pack_sequences_best_fit_vs_first_fit():
         f"First fit sequences: {len(first_fit_seqs)}, sizes: {[len(s) for s in first_fit_seqs]}"
     )
 
-    # Both should achieve same number of bins for this case
-    assert len(best_fit_seqs) == len(first_fit_seqs)
+    # 18 tokens in bins of 10: two bins (7+3, 3+5) is optimal, and both
+    # strategies reach it for this input.
+    assert len(best_fit_seqs) == 2
+    assert len(first_fit_seqs) == 2
 
 
 if __name__ == "__main__":

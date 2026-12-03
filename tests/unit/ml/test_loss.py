@@ -192,11 +192,14 @@ class TestCausalLoss(unittest.TestCase):
         loss_standard = standard_loss(logits, labels)
         loss_chunked = chunked_loss(logits, labels)
 
-        # bfloat16 has less precision, so use looser tolerance
-        self.assertAlmostEqual(
-            loss_standard.item(),
-            loss_chunked.item(),
-            places=3,
+        # Both losses are bf16 scalars (~11 here, where one bf16 ulp is
+        # 0.0625), so differing rounding legitimately moves them by an ulp;
+        # compare relatively rather than to fixed decimal places.
+        torch.testing.assert_close(
+            loss_chunked.float(),
+            loss_standard.float(),
+            rtol=1e-2,
+            atol=0.0,
             msg="Chunked loss should match standard loss with bfloat16",
         )
 

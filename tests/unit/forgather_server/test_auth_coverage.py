@@ -133,6 +133,27 @@ class TestRouteAuthCoverage:
             + "\n".join(f"  {kind:9} {cls:24} {path}" for path, kind, cls in offenders)
         )
 
+    def test_walker_sees_every_openapi_path(self, app):
+        """_walk_routes must reach every route FastAPI itself documents.
+
+        The walker depends on FastAPI/Starlette router internals (e.g. the
+        lazy ``_IncludedRouter`` wrapper). If a FastAPI release changes them
+        so that routes are skipped, the coverage test above would pass
+        vacuously; cross-check against the public OpenAPI schema instead.
+        """
+        import re
+
+        # OpenAPI drops Starlette path converters: "{path:path}" -> "{path}".
+        walked = {
+            re.sub(r"\{(\w+):\w+\}", r"{\1}", path)
+            for path, kind, _ in _walk_routes(app.routes)
+            if kind in ("http", "websocket")
+        }
+        documented = set(app.openapi()["paths"])
+        assert documented, "app.openapi() lists no paths"
+        missing = sorted(documented - walked)
+        assert not missing, f"Routes _walk_routes did not reach: {missing}"
+
     def test_open_paths_correspond_to_registered_routes(self, app):
         """Every entry in _OPEN_PATHS must match a real registered route.
 
