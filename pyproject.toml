@@ -17,8 +17,14 @@ license = "MIT"
 requires-python = ">=3.12"
 
 dependencies = [
-    "accelerate ~= 1.11",
-    "datasets ~= 4.3",
+    # accelerate, datasets, huggingface-hub and tokenizers accept patch
+    # releases only: move them deliberately, together with transformers, and
+    # re-test. huggingface-hub is a transitive dependency, pinned here because
+    # its updates have broken us before (it started rejecting un-namespaced
+    # dataset ids such as "wikitext").
+    "accelerate ~= 1.16.0",
+    "datasets ~= 4.8.5",
+    "huggingface-hub ~= 1.33.0",
     "ipython >= 8.12.3",
     "Jinja2 ~= 3.1",
     "matplotlib ~= 3.8",
@@ -29,7 +35,7 @@ dependencies = [
     # >= 2.21: earlier releases import pkg_resources, which setuptools 82
     # removed.
     "tensorboard >= 2.21",
-    "tokenizers ~= 0.22",
+    "tokenizers ~= 0.23.3",
     # torch and its companion packages (torchvision, torchao) accept patch
     # releases only; upgrading torch means moving all three together and
     # re-testing pipeline parallel on multiple GPUs.
@@ -71,7 +77,6 @@ dependencies = [
     "nvidia-ml-py",
     "openai",
     "anthropic",
-    "huggingface_hub",
     "cryptography",
     "pytest >= 7.0.0",
     "pytest-cov >= 4.0.0",
