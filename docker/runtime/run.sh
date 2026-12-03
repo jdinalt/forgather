@@ -255,9 +255,9 @@ do_create_container() {
         host)
             NET_ARGS=(--network host)
             if [[ -n "${EXTRA_PORTS}" ]]; then
-                echo "[run.sh] warning: EXTRA_PORTS is ignored under NETWORK=host" >&2
+                echo "[run.sh] warning: extra ports (--port) are ignored under host networking" >&2
             fi
-            echo "[run.sh] networking: host (multi-node-friendly; PORT/HOST_BIND/EXTRA_PORTS ignored)" >&2
+            echo "[run.sh] networking: host (multi-node-friendly; --server-port/--bind/--port ignored)" >&2
             ;;
         bridge)
             PORT_ARGS=(-p "${HOST_BIND}:${PORT}:8765")
@@ -347,10 +347,10 @@ EOF
         fi
         if [[ "${NETWORK}" != "host" ]]; then
             cat >&2 <<EOF
-[run.sh] warning: CLUSTER is set but NETWORK=${NETWORK}. Forgather's
+[run.sh] warning: --cluster is set but the network is ${NETWORK}. Forgather's
 [run.sh]   cluster discovery uses mDNS / multicast, which doesn't
 [run.sh]   traverse docker bridge networks. Peers on other nodes
-[run.sh]   will not see this server. Use NETWORK=host for multi-node.
+[run.sh]   will not see this server. Use --network host for multi-node.
 [run.sh]   See docs/guides/multi-node-training.md.
 EOF
         fi

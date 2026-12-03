@@ -61,10 +61,10 @@ docker run -d --init --gpus all --network host \
 Or via helper:
 
 ```bash
-NETWORK=host CLUSTER=<name> NO_AUTH=1 ./fgd --runtime server
+./fgd --runtime server --network host --cluster <name> --no-auth
 ```
 
-`NO_AUTH=1` disables the bearer-token gate — trusted-LAN only, used
+`--no-auth` disables the bearer-token gate — trusted-LAN only, used
 by the smoke test to avoid token-fetching across N containers.
 
 Full Docker reference (every `./fgd` command, flag and env var for

@@ -201,13 +201,13 @@ runtime image's `--cluster` plumbing is first-class — see
 surface. Quick start:
 
 ```bash
-NETWORK=host CLUSTER=lab ./fgd --runtime server
+./fgd --runtime server --network host --cluster lab
 # Or for testing on a trusted LAN with no token gate:
-NETWORK=host CLUSTER=lab NO_AUTH=1 ./fgd --runtime server
+./fgd --runtime server --network host --cluster lab --no-auth
 ```
 
-`NETWORK=host` is **required** for multi-node — mDNS multicast
-doesn't traverse Docker bridge networks. `NO_AUTH=1` skips the
+`--network host` is **required** for multi-node — mDNS multicast
+doesn't traverse Docker bridge networks. `--no-auth` skips the
 bearer-token gate so cluster CLIs across N containers don't have
 to fetch tokens; trusted-LAN only.
 
@@ -891,5 +891,5 @@ loop) are independently useful.
   is the multi-node counterpart.
 - **[Docker images](../getting-started/docker.md)** — full reference
   for the dev and runtime images, including the multi-node
-  CLUSTER/NO_AUTH env-var surface on the runtime image and the
+  `--cluster` / `--no-auth` options on the runtime image and the
   `--init` / HEALTHCHECK plumbing.

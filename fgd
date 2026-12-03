@@ -1,12 +1,12 @@
 #!/bin/bash
 # fgd — Forgather Docker: build and run Forgather in a container.
 #
-# Usage: ./fgd [--runtime] <command> [args...]
+# Usage: ./fgd [--runtime] [--name NAME] <command> [options] [args...]
 #
 # Commands:
 #   build [args...]     Build the image (args go to the build backend;
 #                       try `./fgd build --help`).
-#   server [start] [-- server-args...]
+#   server [start] [OPTIONS] [-- server-args...]
 #                       Start the container if needed, run `forgather
 #                       server` in it in the background, and print its URL.
 #                       Configure the server in its config file
@@ -20,29 +20,52 @@
 #   logs [-f]           Show the server log (-f: follow).
 #   shell               Interactive shell in the container.
 #   exec CMD [ARGS...]  Run a command in the container.
-#   up                  Create / start the container (no server, no shell).
+#   up [OPTIONS]        Create / start the container (no server, no shell).
 #   down                Stop the container (and everything in it).
 #   rm                  Remove the container (stopping it first).
-#   recreate            Remove and re-create the container. Needed for
-#                       container-creation settings (GPUS, NETWORK,
-#                       EXTRA_MOUNTS, ...) to take effect.
+#   recreate [OPTIONS]  Remove and re-create the container (to change its
+#                       OPTIONS, or to roll forward to a rebuilt image).
 #   status              Container and server state.
 #   help                This text.
 #
-# Images:
-#   (default)   Dev image — your clone is bind-mounted, edits go live.
-#               Container: forgather-dev-$USER, image forgather-dev:$USER.
-#   --runtime   Runtime image — self-contained, the server is the
-#               container's main process. Container: forgather-server,
-#               image forgather:latest. `server` = `up` + `url` here.
-#               Set FGD_IMAGE=runtime to make it the default.
+# Global options (before the command):
+#   --runtime           Use the runtime image (default: the dev image).
+#   --dev-image         Use the dev image (when FGD_IMAGE=runtime is set).
+#   --name NAME         Container name (default: forgather-dev-$USER;
+#                       runtime: forgather-server).
+#
+# Container OPTIONS (up / server / recreate). They take effect when the
+# container is created; for an existing one, use `recreate`:
+#   --image TAG         Image to run (dev: forgather-dev:$USER;
+#                       runtime: forgather:latest).
+#   --gpus SPEC         all (default), none, or a device list like 0,1.
+#   --network MODE      host (dev default) or bridge (runtime default).
+#   --bind ADDR         Bridge mode: host address to publish ports on
+#                       (default 127.0.0.1).
+#   --port [ADDR:]HOST:CTR
+#                       Bridge mode: publish an extra port (repeatable;
+#                       ADDR defaults to the --bind address).
+#   --mount SRC[:DST]   Bind-mount a host path (repeatable; DST defaults
+#                       to SRC).
+#   Runtime image only:
+#   --server-port N     Host port for the server (bridge mode; default 8765).
+#   --cluster NAME      Cluster name (use with --network host).
+#   --cluster-address IP
+#                       Address to advertise to cluster peers.
+#   --no-auth           Disable the login token. Trusted LAN only.
+#   --tls-init          Provision TLS on first start.
+#   --state-volume VOL  Volume or host path for server state
+#                       (default: the forgather-state volume; '' = none).
+#   --hf-cache [PATH]   Share a host HuggingFace cache
+#                       (default PATH: ~/.cache/huggingface).
+#   --dev [PATH]        DEBUG ONLY: mount a clone over the image's source
+#                       (default PATH: this clone).
+#
+# Defaults for any of these can be kept in ~/.config/forgather/docker.env
+# (see docs/getting-started/docker.md); options given here win.
 #
 # Quick start:
 #   ./fgd build && ./fgd server     # then open the printed URL
-#
-# Settings are environment variables, read when the container is created
-# (IMAGE, NAME, GPUS, NETWORK, EXTRA_MOUNTS, ...); they can be persisted
-# in ~/.config/forgather/docker.env. See docs/getting-started/docker.md.
 
 set -euo pipefail
 
@@ -52,6 +75,14 @@ DOCKER_DIR="${REPO_ROOT}/docker"
 # shellcheck source=docker/_lib.sh
 source "${DOCKER_DIR}/_lib.sh"
 lib_load_config
+
+# Settings the backends read. docker.env was loaded above; export what
+# it set and stop the backends from re-reading it, so that options
+# parsed below override it whatever assignment style the file uses.
+SETTINGS=(IMAGE NAME GPUS NETWORK HOST_BIND EXTRA_PORTS EXTRA_MOUNTS PORT
+    HF_CACHE_HOST STATE_VOLUME CLUSTER CLUSTER_ADDRESS NO_AUTH TLS_INIT DEV)
+export "${SETTINGS[@]}"
+export FORGATHER_DOCKER_CONFIG=/dev/null
 
 # The backends print a deprecation note when invoked directly; this
 # marks them as called from here.
@@ -66,12 +97,16 @@ usage() {
     sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed -e 's/^# \{0,1\}//'
 }
 
-# ---------- image selection ----------------------------------------
+# ---------- global options ------------------------------------------
 FLAVOR="${FGD_IMAGE:-dev}"
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --runtime) FLAVOR=runtime; shift ;;
         --dev-image) FLAVOR=dev; shift ;;
+        --name) [[ $# -ge 2 ]] || die "--name needs a value"; NAME="$2"; shift 2 ;;
+        --name=*) NAME="${1#--name=}"; shift ;;
+        -h | --help) usage; exit 0 ;;
+        -*) die "unknown option before the command: $1 (container options go after it, e.g. ./fgd up --gpus none)" ;;
         *) break ;;
     esac
 done
@@ -93,6 +128,100 @@ export NAME
 
 CMD="${1:-help}"
 [[ $# -gt 0 ]] && shift
+
+# ---------- container options ---------------------------------------
+# Parse container OPTIONS (see the header) into the settings the
+# backends read. Stops at the first non-option or `--`; the rest is
+# left in REST. CREATE_OPTS records what was given, for the "already
+# exists" warning.
+CREATE_OPTS=()
+REST=()
+parse_create_opts() {
+    local opt val spec
+    local port_specs=()
+    while [[ $# -gt 0 ]]; do
+        opt="$1"
+        val=""
+        case "${opt}" in
+            --*=*) val="${opt#*=}"; opt="${opt%%=*}" ;;
+        esac
+        # Options whose value is optional take the next word only when
+        # it doesn't look like an option.
+        case "${opt}" in
+            --image | --gpus | --network | --bind | --port | --mount | \
+                --server-port | --cluster | --cluster-address | --state-volume)
+                if [[ "$1" != *=* ]]; then
+                    [[ $# -ge 2 ]] || die "${opt} needs a value"
+                    val="$2"
+                    shift
+                fi
+                ;;
+            --hf-cache | --dev)
+                if [[ "$1" != *=* && $# -ge 2 && "$2" != -* ]]; then
+                    val="$2"
+                    shift
+                fi
+                ;;
+        esac
+        case "${opt}" in
+            --image) IMAGE="${val}" ;;
+            --gpus)
+                # A bare device list is wrapped the way `docker --gpus`
+                # needs it.
+                if [[ "${val}" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+                    val="\"device=${val}\""
+                fi
+                GPUS="${val}"
+                ;;
+            --network)
+                case "${val}" in host | bridge) ;; *) die "--network must be host or bridge" ;; esac
+                NETWORK="${val}"
+                ;;
+            --bind) HOST_BIND="${val}" ;;
+            --port) port_specs+=("${val}") ;;
+            --mount)
+                [[ "${val}" == *:* ]] || val="${val}:${val}"
+                EXTRA_MOUNTS="${EXTRA_MOUNTS:+${EXTRA_MOUNTS} }-v ${val}"
+                ;;
+            --server-port | --cluster | --cluster-address | --no-auth | \
+                --tls-init | --state-volume | --hf-cache | --dev)
+                [[ "${FLAVOR}" == runtime ]] \
+                    || die "${opt} applies to the runtime image (./fgd --runtime ...); the dev image's server is configured in its config file"
+                case "${opt}" in
+                    --server-port) PORT="${val}" ;;
+                    --cluster) CLUSTER="${val}" ;;
+                    --cluster-address) CLUSTER_ADDRESS="${val}" ;;
+                    --no-auth) NO_AUTH=1 ;;
+                    --tls-init) TLS_INIT=1 ;;
+                    --state-volume) STATE_VOLUME="${val}" ;;
+                    --hf-cache) HF_CACHE_HOST="${val:-${HOME}/.cache/huggingface}" ;;
+                    --dev) DEV="${val:-1}" ;;
+                esac
+                ;;
+            -h | --help) usage; exit 0 ;;
+            --) shift; break ;;
+            -*) die "unknown option: $1 (see ./fgd help)" ;;
+            *) break ;;
+        esac
+        CREATE_OPTS+=("${opt}")
+        shift
+    done
+    REST=("$@")
+    # A port without an address is published on --bind (default
+    # loopback), like the server's own ports, not on every interface.
+    for spec in "${port_specs[@]}"; do
+        [[ "${spec}" == *:*:* ]] || spec="${HOST_BIND:-127.0.0.1}:${spec}"
+        EXTRA_PORTS="${EXTRA_PORTS:+${EXTRA_PORTS} }-p ${spec}"
+    done
+}
+
+# Container options only apply at creation; say so rather than ignore
+# them silently when the container already exists.
+warn_if_exists() {
+    if [[ ${#CREATE_OPTS[@]} -gt 0 && "$(lib_container_state)" != absent ]]; then
+        echo "[fgd] warning: container ${NAME} already exists; container options (${CREATE_OPTS[*]}) only apply when it is created. To apply them, use: ./fgd recreate <options>" >&2
+    fi
+}
 
 # ---------- dev-image server management -----------------------------
 # The dev container's main process is `sleep infinity`, so the server
@@ -342,18 +471,22 @@ dev_server_status() {
     fi
 }
 
-# Split "server" args into an optional action and the server args that
-# follow `--` (or everything, when no action is given).
+# Split "server" args into an optional action, container options, and
+# the server args that follow `--`.
 parse_server_args() {
     ACTION=start
-    SERVER_ARGS=()
     if [[ $# -gt 0 ]]; then
         case "$1" in
             start | stop | restart | status) ACTION="$1"; shift ;;
         esac
     fi
-    [[ "${1:-}" == "--" ]] && shift
-    SERVER_ARGS=("$@")
+    local had_sep=0 a
+    for a in "$@"; do [[ "${a}" == "--" ]] && had_sep=1; done
+    parse_create_opts "$@"
+    SERVER_ARGS=("${REST[@]}")
+    if [[ ${#SERVER_ARGS[@]} -gt 0 && "${had_sep}" == 0 ]]; then
+        die "unexpected argument: ${SERVER_ARGS[0]} (pass forgather server arguments after --)"
+    fi
 }
 
 # ---------- dispatch -----------------------------------------------
@@ -365,6 +498,9 @@ case "${CMD}" in
         exec "${BUILD}" "$@"
         ;;
     up)
+        parse_create_opts "$@"
+        [[ ${#REST[@]} -eq 0 ]] || die "unexpected argument: ${REST[0]}"
+        warn_if_exists
         if [[ "${FLAVOR}" == runtime ]]; then exec "${RUN}"; fi
         exec "${RUN}" --up
         ;;
@@ -375,6 +511,8 @@ case "${CMD}" in
         exec "${RUN}" --rm
         ;;
     recreate)
+        parse_create_opts "$@"
+        [[ ${#REST[@]} -eq 0 ]] || die "unexpected argument: ${REST[0]}"
         "${RUN}" --rm
         if [[ "${FLAVOR}" == runtime ]]; then exec "${RUN}"; fi
         exec "${RUN}" --up
@@ -394,9 +532,12 @@ case "${CMD}" in
         ;;
     server)
         parse_server_args "$@"
+        [[ "${ACTION}" == start || "${ACTION}" == restart ]] || [[ ${#CREATE_OPTS[@]} -eq 0 ]] \
+            || die "container options apply to server start / restart"
+        warn_if_exists
         if [[ "${FLAVOR}" == runtime ]]; then
             [[ ${#SERVER_ARGS[@]} -eq 0 ]] \
-                || die "the runtime image's server flags are set at creation (CLUSTER, NO_AUTH, ...); see ./fgd --runtime build --help and docs/getting-started/docker.md"
+                || die "the runtime image's server is configured with container options (--cluster, --no-auth, ...), set when the container is created; see ./fgd help"
             case "${ACTION}" in
                 start) "${RUN}"; exec "${RUN}" --url ;;
                 stop) exec "${RUN}" --stop ;;

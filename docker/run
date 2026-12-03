@@ -133,8 +133,8 @@ check_uncovered_symlinks() {
             echo "[run]   ${REPO_ROOT}"
             echo "[run]   -> ${repo_real}"
             echo "[run] without a bind-mount covering the target, the container's"
-            echo "[run] workdir will fail to resolve. add the target root to EXTRA_MOUNTS:"
-            echo "[run]   EXTRA_MOUNTS=\"-v ${repo_top}:${repo_top}\" ./fgd recreate"
+            echo "[run] workdir will fail to resolve. mount the target root:"
+            echo "[run]   ./fgd recreate --mount ${repo_top}"
         } >&2
         exit 2
     fi
@@ -167,7 +167,7 @@ check_uncovered_symlinks() {
 
     local mounts
     mounts="$(printf '%s\n' "${entries}" \
-        | awk -F'\t' '!seen[$1]++ { printf " -v %s:%s", $1, $1 } END { print "" }' \
+        | awk -F'\t' '!seen[$1]++ { printf " --mount %s", $1 } END { print "" }' \
         | sed 's/^ //')"
 
     {
@@ -175,8 +175,8 @@ check_uncovered_symlinks() {
         printf '%s\n' "${entries}" \
             | awk -F'\t' '!shown[$1]++ { printf "[run]   %s   (e.g. %s)\n", $1, $2 }'
         echo "[run] those links will dangle inside the container."
-        echo "[run] add the target roots to EXTRA_MOUNTS so paths keep resolving:"
-        echo "[run]   EXTRA_MOUNTS=\"${mounts}\" ./fgd recreate"
+        echo "[run] mount the target roots so paths keep resolving:"
+        echo "[run]   ./fgd recreate ${mounts}"
     } >&2
 }
 
@@ -194,7 +194,7 @@ do_create_container() {
         host)
             NET_ARGS=(--network host)
             if [[ -n "${EXTRA_PORTS}" ]]; then
-                echo "warning: EXTRA_PORTS is ignored under NETWORK=host" >&2
+                echo "warning: extra ports (--port) are ignored under host networking" >&2
             fi
             ;;
         bridge)
@@ -272,7 +272,7 @@ do_create_container() {
         docker rm -f "${NAME}" > /dev/null 2>&1 || true
         if [[ "${GPUS}" != "none" ]]; then
             echo "[run] hint: if this host has no NVIDIA driver, retry with:" >&2
-            echo "[run]   GPUS=none ./fgd up" >&2
+            echo "[run]   ./fgd up --gpus none" >&2
         fi
         exit "${rc}"
     fi

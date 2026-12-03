@@ -742,7 +742,7 @@ docker push myregistry.lan/forgather:cluster
 docker save forgather:cluster | ssh peer.lan 'docker load'
 
 # On each peer:
-IMAGE=forgather:cluster ./fgd --runtime recreate
+./fgd --runtime recreate --image forgather:cluster
 ```
 
 Every peer container, on first start, copies the baked seed into its
@@ -786,10 +786,10 @@ Three runtime-only patterns (no bake), in order of complexity:
 **1. Single-machine HTTPS bring-up (recommended for first-time users):**
 
 ```bash
-TLS_INIT=1 ./fgd --runtime recreate
+./fgd --runtime recreate --tls-init
 ```
 
-`TLS_INIT=1` makes the container run `forgather tls init` on first
+`--tls-init` makes the container run `forgather tls init` on first
 start (no-op on subsequent starts — the cert is in the named volume
 already). The launcher detects TLS state and prints the
 `https://…?token=…` URL.
@@ -811,7 +811,7 @@ bind-mount your host config dir into the container so both share
 the same CA + cert:
 
 ```bash
-STATE_VOLUME=$HOME/.config/forgather ./fgd --runtime recreate
+./fgd --runtime recreate --state-volume $HOME/.config/forgather
 ```
 
 The container sees the host's TLS state and serves HTTPS off the
@@ -843,14 +843,13 @@ forgather tls install --cert /tmp/peer-tls/server.crt \
 # it to land in the host's real config dir)
 
 # Launch the container reusing that state.
-CLUSTER=mycluster NETWORK=host \
-    STATE_VOLUME=$HOME/forgather-state \
-    ./fgd --runtime recreate
+./fgd --runtime recreate --network host --cluster mycluster \
+    --state-volume $HOME/forgather-state
 ```
 
-> **`NO_AUTH=1` is independent of TLS.** Set both for the smoke-test
+> **`--no-auth` is independent of TLS.** Set both for the smoke-test
 > mode used by `tests/smoke_runtime_multinode.sh`; set neither for
-> a production-shape deployment. `TLS_INIT=1` + `NO_AUTH=1`
+> a production-shape deployment. `--tls-init` + `--no-auth`
 > together gives encrypted-transport-but-no-token-required, which
 > is the right tradeoff for a fully trusted LAN where peers can't
 > easily share tokens but can still benefit from preventing

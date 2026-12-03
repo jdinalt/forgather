@@ -186,11 +186,12 @@ troubleshooting.
 git clone https://github.com/jdinalt/forgather.git
 cd forgather
 ./fgd build               # per-user CUDA dev image (~3 GB); bakes in your host UID/GID
-./fgd build --cpu         # CPU-only build (~1.5 GB) for GPU-less hosts — pair with GPUS=none
+./fgd build --cpu         # CPU-only build (~1.5 GB) for GPU-less hosts — pair with --gpus none
 ./fgd server              # start the container + web UI server; prints its URL
 ./fgd shell               # interactive shell: --gpus all, $HOME bind-mounted, host networking
-# Hosts with no NVIDIA driver: prefix the first container command with
-# GPUS=none (e.g. `GPUS=none ./fgd server`), or `GPUS=none ./fgd recreate`.
+# Hosts with no NVIDIA driver: pass --gpus none to the command that
+# creates the container (`./fgd server --gpus none`), or
+# `./fgd recreate --gpus none`.
 
 # Inside the container (./fgd shell):
 forgather ls -r
@@ -203,7 +204,7 @@ SPA is ready; the container is long-lived (open more shells with
 `./fgd shell`, roll forward after a rebuild with `./fgd recreate`). `--cpu`
 builds with the CPU-only PyTorch wheel from `download.pytorch.org/whl/cpu`
 (CLI/config sanity-checks only — CPU training is orders of magnitude
-slower). For `GPUS` / `NETWORK` / `EXTRA_MOUNTS` overrides, the
+slower). For container options (`--gpus`, `--network`, `--mount`, ...), the
 container lifecycle, networking, and the runtime image, see the
 [Docker images](docker.md) reference.
 
