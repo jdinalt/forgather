@@ -91,7 +91,10 @@ dependencies = [
     "cut-cross-entropy >= 25.1",
     # liger-kernel tracks transformers and triton internals; patch releases only.
     "liger-kernel ~= 0.8.5",
-    "triton",
+    # CUDA torch pins triton exactly, but CPU torch does not constrain it, so
+    # without this the CPU images resolve a triton built for a newer torch.
+    # Keep it at the version torch 2.10 pins; move it together with torch.
+    "triton ~= 3.6.0",
     "dacite",
     # Documentation toolchain. Bundled into the base install (rather
     # than gated behind a [docs] extra) because the dep-tree footprint
