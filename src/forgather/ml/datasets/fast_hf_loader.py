@@ -717,10 +717,10 @@ def _remote_load_iterable_dataset(
         body = _do_load_once(server_url, token, load_args)
     except DatasetServerUnreachable as exc:
         raise RuntimeError(
-            f"Could not reach dataset server at {server_url}: {exc}. "
-            "If you don't intend to use a dataset server, set the dataset "
-            "source to 'Local' (CLI: --dataset local) to load the dataset "
-            "in-process."
+            f"Could not reach dataset server at {server_url}: "
+            f"{str(exc).rstrip('.')}. If you don't intend to use a dataset "
+            "server, set the dataset source to 'Local' (CLI: --dataset "
+            "local) to load the dataset in-process."
         ) from exc
     backend = ResilientRemoteBackend(
         server_url,

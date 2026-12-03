@@ -562,9 +562,13 @@ route to. The router can't tell "warming up" from "never configured"
 without guards the job would retry forever. Three guards, all keyed on
 `cluster_dataset_inventory.cluster_has_dataset_servers()` — `True` if
 any server is configured cluster-wide (healthy or not, or one was seen
-healthy this master tenure), `False` once a master collect pass has
-confirmed none, `None` when unknown (non-master node with no local
-servers, or before the first collect pass):
+healthy this master tenure), `False` only when confirmed none, `None`
+when unknown. Confirming absence requires this node to be the live
+master for at least `NO_SERVERS_CONFIRM_GRACE_SECONDS` (30 s — a new
+master learns its peers only once peer-pull confirms them) and the
+latest collect pass to have heard from every known peer (no unreachable
+member, no failed fetch). A non-master node with no local servers
+answers `None`:
 
 - **Defaults.** `GET /api/cluster/dataset_routing` returns
   `{has_servers, detail}` (non-master nodes proxy to master). The
@@ -574,7 +578,11 @@ servers, or before the first collect pass):
   Auto option.
 - **Submit-time rejection.** `dataset_source.resolve_to_env` raises
   (→ HTTP 400) on `kind: "auto"` when cluster mode is off or
-  `has_servers` is `False`. Unknown lets the submit through.
+  `has_servers` is `False`. Unknown lets the submit through — so an
+  explicit `auto` submitted on a non-master node, or within the grace
+  period, can still start and retry with the runtime hint below.
+  `forgather diloco resume` keeps `auto` as its default regardless:
+  resumed workers rejoin a running group and must not switch source.
 - **Runtime hint.** When the inventory is confirmed empty the router's
   503 detail says so (it stays 503, not 410: a running job must ride
   out an empty window, never fail or fall back mid-run). The resilient

@@ -72,10 +72,19 @@ def _entry(server_id: str = "s1", healthy: bool = False) -> MasterServerEntry:
     )
 
 
+def _past_grace(inv: MasterInventory) -> None:
+    """Pretend ``inv`` became master long enough ago to confirm absence."""
+    inv._master_become_ts -= (
+        cluster_dataset_inventory.NO_SERVERS_CONFIRM_GRACE_SECONDS + 1
+    )
+
+
 def _single_node_master() -> None:
-    """Activate a one-node cluster and make the inventory master."""
+    """Activate a one-node cluster and make the inventory master, past
+    the confirmation grace period."""
     cluster.activate("c", port=8765)
     master_inventory.set_master_state(True)
+    _past_grace(master_inventory)
 
 
 # ---------------------------------------------------------------------------
@@ -92,11 +101,28 @@ class TestHasAnyServer:
         inv.set_master_state(True)
         assert inv.has_any_server() is None
 
-    def test_false_after_empty_collect(self):
+    def test_false_after_complete_empty_collect_past_grace(self):
+        inv = MasterInventory()
+        inv.set_master_state(True)
+        _past_grace(inv)
+        inv.merge_servers({})
+        assert inv.has_any_server() is False
+
+    def test_unknown_within_grace(self):
+        # A new master may not know its peers yet: an empty pass right
+        # after election proves nothing.
         inv = MasterInventory()
         inv.set_master_state(True)
         inv.merge_servers({})
-        assert inv.has_any_server() is False
+        assert inv.has_any_server() is None
+
+    def test_unknown_after_incomplete_collect(self):
+        # A missed peer (unreachable, failed fetch) may host a server.
+        inv = MasterInventory()
+        inv.set_master_state(True)
+        _past_grace(inv)
+        inv.merge_servers({}, complete=False)
+        assert inv.has_any_server() is None
 
     def test_true_with_unhealthy_server(self):
         # Configured-but-down is an outage, not "never configured".
@@ -111,6 +137,41 @@ class TestHasAnyServer:
         inv.mark_observed_healthy()
         inv.merge_servers({})
         assert inv.has_any_server() is True
+
+
+def test_unknown_when_no_longer_live_master(monkeypatch):
+    # The inventory's cached master flag lags a role change; the live
+    # cluster view wins so a demoted node doesn't answer from stale state.
+    _single_node_master()
+    master_inventory.merge_servers({})
+    assert cluster_dataset_inventory.cluster_has_dataset_servers() is False
+    monkeypatch.setattr(cluster, "is_self_master", lambda: False)
+    assert cluster_dataset_inventory.cluster_has_dataset_servers() is None
+
+
+def test_collect_tick_marks_unreachable_peer_incomplete(monkeypatch):
+    import asyncio
+    import uuid
+
+    import httpx
+
+    _single_node_master()
+    cluster.update_member(
+        str(uuid.uuid4()),
+        hostname="peer1",
+        address="10.0.0.7",
+        port=8765,
+        cluster_name="c",
+        source="discovery",  # identity only -> starts unreachable
+    )
+
+    async def run():
+        async with httpx.AsyncClient() as client:
+            await cluster_dataset_inventory._collect_servers_tick(client)
+
+    asyncio.run(run())
+    assert master_inventory._last_collect_complete is False
+    assert master_inventory.has_any_server() is None
 
 
 def test_local_servers_count_before_master_collects(monkeypatch):

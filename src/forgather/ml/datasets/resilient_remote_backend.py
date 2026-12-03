@@ -63,10 +63,10 @@ MAX_RETRY_SECONDS_ENV_VAR = "FORGATHER_DATASET_CLIENT_MAX_RETRY_SECONDS"
 #: started. Once a load has succeeded, failures are treated as outages
 #: and logged without the hint.
 _NEVER_CONNECTED_HINT = (
-    ". Hint: no dataset server has been reached yet. If you don't run "
-    "one, resubmit with the dataset source set to 'Local' "
-    "(CLI: --dataset local) to load the dataset in-process; this job "
-    "keeps retrying until a server answers or it is cancelled."
+    ". Hint: no dataset server has been reached yet. This job keeps "
+    "retrying until one answers. If you don't run a dataset server, "
+    "cancel this job and resubmit with Dataset source set to "
+    "'Local (in-process loader)' (CLI: --dataset local)."
 )
 
 #: Env vars consulted to find the local forgather_server when running

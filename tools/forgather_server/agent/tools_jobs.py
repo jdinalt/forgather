@@ -377,17 +377,23 @@ def _default_dataset_source() -> str:
     runs in cluster mode with no dataset server, where "auto" would be
     rejected at enqueue."""
     try:
-        from .. import cluster, cluster_dataset_inventory
+        from .. import cluster
 
-        if (
-            cluster.self_identity() is not None
-            and cluster_dataset_inventory.cluster_has_dataset_servers()
-            is not False
-        ):
-            return "auto"
+        in_cluster = cluster.self_identity() is not None
     except Exception:
         log.debug("cluster self-identity probe failed", exc_info=True)
-    return "local"
+        return "local"
+    if not in_cluster:
+        return "local"
+    try:
+        from .. import cluster_dataset_inventory
+
+        has_servers = cluster_dataset_inventory.cluster_has_dataset_servers()
+    except Exception:
+        # Unknown -> keep auto, same as the CLI's failed routing probe.
+        log.warning("dataset-server probe failed; defaulting to auto", exc_info=True)
+        has_servers = None
+    return "local" if has_servers is False else "auto"
 
 
 def _render_dynamic_arg_flags(

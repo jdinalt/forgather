@@ -871,7 +871,9 @@ async def dataset_routing() -> DatasetRoutingResponse:
     """
     if not cluster.is_active():
         return DatasetRoutingResponse(has_servers=None)
-    has = cluster_dataset_inventory.cluster_has_dataset_servers()
+    has = await asyncio.to_thread(
+        cluster_dataset_inventory.cluster_has_dataset_servers
+    )
     if has is None and not _self_is_master():
         # Only the master holds the cluster-wide view; this node has
         # no servers of its own. Ask the master.
@@ -1379,7 +1381,10 @@ async def dataset_router_resolve(
             # an empty window rather than die. The detail tells the
             # operator which case they're in — the resilient client
             # logs it on every retry.
-            if cluster_dataset_inventory.cluster_has_dataset_servers() is False:
+            has = await asyncio.to_thread(
+                cluster_dataset_inventory.cluster_has_dataset_servers
+            )
+            if has is False:
                 detail = cluster_dataset_inventory.NO_DATASET_SERVERS_HINT
             else:
                 detail = (

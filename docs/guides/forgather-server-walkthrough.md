@@ -178,6 +178,10 @@ docs at <http://localhost:8000/> alongside the UI you're using.
 
 ![Jobs panel showing the running mkdocs job with its clickable URL](screenshots/03-mkdocs-job-card.png)
 
+The docs are built from source when the MkDocs job starts, so they may take
+a minute or so to become available; if the link shows an error, wait a
+moment and reload.
+
 ## 4. Find the Tiny Llama project
 
 Expand the **Projects** group in the sidebar. You should see a
@@ -262,15 +266,17 @@ The submit modal exposes the config's dynamic args, requested GPU
 count, and priority. The default `v2.yaml` config is set up to use however
 many GPUs are assigned; if you have more than one GPU, change the **Requested GPUs** field to
 the number of GPUs to use (the config will adapt — single-GPU training still works, just
-without DDP). Leave the other fields at their defaults and submit.
+without DDP). Leave the other fields at their defaults, then scroll
+down and check that **Dataset source** reads **Local (in-process
+loader)** before you submit.
 
-> **Dataset source.** The dialog's **Dataset source** field should read
-> **Local (in-process loader)**: the training process loads the dataset
-> itself. **Auto (cluster routing)** fetches examples through a separate
-> dataset server instead; it is disabled, marked *(no dataset servers)*,
-> until one is running (**Datasets → Servers**), and becomes the default
-> once one is. If a job ever logs `dataset_server … unreachable;
-> retrying`, this field is the first thing to check.
+> **Dataset source.** **Local** means the training process loads the
+> dataset itself. **Auto (cluster routing)** fetches examples through a
+> separate dataset server instead; it is disabled (*needs a dataset
+> server*) until one is running (**Datasets** view → **servers** tab),
+> and becomes the default once one is. If a job logs
+> `dataset_server … unreachable (…); retrying`, this field is the first
+> thing to check.
 
 ![Submit modal with v2.yaml's dynamic args and GPU=2](screenshots/09-submit-modal.png)
 

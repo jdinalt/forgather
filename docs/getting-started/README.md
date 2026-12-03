@@ -9,11 +9,10 @@ for the full reference).
 > **Prefer a web UI?** Forgather ships with a single-user web frontend
 > over the same APIs the CLI uses — project browsing, queued training,
 > live GPU monitoring, log viewing, an in-browser editor, and a chat
-> client against served models. If that sounds more useful than the
-> CLI to you, jump straight to the
+> client against served models. The
 > [**Forgather server walkthrough**](../guides/forgather-server-walkthrough.md)
-> — it's an end-to-end tour from a fresh install to chatting with a
-> small model you train along the way.
+> is the recommended starting point — an end-to-end tour from a fresh
+> install to chatting with a small model you train along the way.
 >
 > ![Forgather server first-load view](../guides/screenshots/05-trefs-graph.png)
 

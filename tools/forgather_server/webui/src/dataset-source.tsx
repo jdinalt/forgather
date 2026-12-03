@@ -131,6 +131,10 @@ export function useDatasetSource(
     queryFn: api.getClusterDatasetRouting,
     refetchInterval: 10000,
     enabled: clusterActive,
+    // Seeding waits on this query; default retries would hold the
+    // seed back ~7s on a failing endpoint, then overwrite whatever the
+    // user picked meanwhile. An error just means "unknown".
+    retry: false,
   });
   // Only a confirmed "none" counts; unknown (null / fetch error) keeps
   // the cluster-mode default of auto.
@@ -142,6 +146,8 @@ export function useDatasetSource(
 
   const [source, setSource] = useState<DatasetSource | null>(null);
   const [seeded, setSeeded] = useState<boolean>(false);
+  // Set once the user picks a source by hand; their pick then always wins.
+  const [touched, setTouched] = useState<boolean>(false);
 
   const ready = opts.ready ?? true;
   useEffect(() => {
@@ -191,10 +197,25 @@ export function useDatasetSource(
     ready,
   ]);
 
+  // The routing answer can turn into a confirmed "no servers" after
+  // seeding — the master won't confirm it until its peers are known, so
+  // a dialog opened right after server start seeds "auto" from an
+  // "unknown". Follow up by switching to Local unless the user chose.
+  useEffect(() => {
+    if (seeded && !touched && noClusterServers && source?.kind === "auto") {
+      setSource(null);
+    }
+  }, [seeded, touched, noClusterServers, source]);
+
+  const onUserPick = (s: DatasetSource | null) => {
+    setTouched(true);
+    setSource(s);
+  };
+
   const selector = (
     <DatasetSourceSelector
       value={source}
-      onChange={setSource}
+      onChange={onUserPick}
       locals={locals}
       users={users}
       clusterServers={clusterServers}
@@ -299,7 +320,7 @@ export function DatasetSourceSelector({
       if (!clusterActive)
         return "auto routing requires cluster mode on the forgather_server";
       if (noClusterServers)
-        return "no dataset servers are configured in this cluster, so auto routing has nothing to route to";
+        return "no dataset server is running in this cluster, so Auto has nothing to route to. Switch to Local, or start one under Datasets → servers";
       return null;
     }
     if (value.kind !== "server") return null;
@@ -330,6 +351,8 @@ export function DatasetSourceSelector({
 
   const description = (() => {
     if (currentDiagnostic) {
+      if (value?.kind === "auto" && noClusterServers)
+        return `⚠ ${currentDiagnostic}.`;
       return `⚠ ${currentDiagnostic} — submit will fail with a clear error; pick a different source or switch to Local`;
     }
     if (value?.kind === "auto") {
@@ -345,8 +368,8 @@ export function DatasetSourceSelector({
     if (noClusterServers) {
       return (
         "Training loads datasets in-process (the default). Auto " +
-        "routing is unavailable until a dataset server is started " +
-        "(Datasets → Servers)."
+        "routing needs a dataset server; start one under " +
+        "Datasets → servers to enable it."
       );
     }
     return "Training loads datasets in-process (the default).";
@@ -363,12 +386,12 @@ export function DatasetSourceSelector({
               disabled={noClusterServers && currentId !== "auto"}
               title={
                 noClusterServers
-                  ? "no dataset servers are configured in this cluster"
+                  ? "No dataset server is running in this cluster. Start one under Datasets → servers to enable Auto."
                   : ""
               }
             >
               Auto (cluster routing)
-              {noClusterServers ? " (no dataset servers)" : ""}
+              {noClusterServers ? " — needs a dataset server" : ""}
             </option>
           )}
           <option value="local">Local (in-process loader)</option>

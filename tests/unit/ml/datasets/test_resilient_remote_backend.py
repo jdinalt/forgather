@@ -594,14 +594,14 @@ class TestNeverConnectedHint:
         )
         text = self._warn(monkeypatch, caplog, w)
         assert "<auto: cluster router>" in text
-        assert "'Local'" in text
+        assert "--dataset local" in text
 
     def test_no_hint_after_first_load(self, monkeypatch, caplog):
         w = ResilientRemoteBackend("http://h:1", None, {"path": "x"})
         w._has_ever_loaded = True
         text = self._warn(monkeypatch, caplog, w)
         assert "boom" in text
-        assert "'Local'" not in text
+        assert "--dataset local" not in text
 
 
 class TestRouterResolverWire:

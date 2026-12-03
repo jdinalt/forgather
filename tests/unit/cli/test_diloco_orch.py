@@ -720,6 +720,18 @@ class TestResolveDatasetSource:
         assert "no dataset servers" in cap.err
         assert cap.out == ""
 
+    def test_resume_never_downgrades_to_local(self):
+        # Resuming a running group must not quietly switch its data source;
+        # with no servers the submit is rejected server-side instead.
+        client = FakeClient(
+            cluster_self={"node_id": "n1"}, has_dataset_servers=False
+        )
+        assert orch.resolve_dataset_source(
+            client,
+            argparse.Namespace(dataset=None),
+            local_when_no_servers=False,
+        ) == {"kind": "auto"}
+
     def test_unset_keeps_auto_when_servers_exist(self):
         client = FakeClient(
             cluster_self={"node_id": "n1"}, has_dataset_servers=True

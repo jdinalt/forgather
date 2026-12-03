@@ -12,7 +12,7 @@ Follow these in order:
 
 1. **[Installation](getting-started/installation.md)** — host venv (pip / uv), or **[Docker images](getting-started/docker.md)** (the recommended path on Linux).
 2. **[Forgather Server Walkthrough](guides/forgather-server-walkthrough.md)** — the full web-UI tour: fresh install → train a small model → chat with it.
-3. **[Getting Started](getting-started/README.md)** — your first training run and the key CLI commands.
+3. **[Getting Started](getting-started/README.md)** — a first training run from the command line, plus the key CLI commands.
 4. **[Core Concepts](core-concepts/README.md)** — the configuration pipeline, projects, templates, and trainers.
 5. **[Tiny Llama tutorial](tutorials/tiny_llama/README.md)** — a hands-on first project.
 
