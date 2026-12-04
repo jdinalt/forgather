@@ -2,9 +2,18 @@
 
 Per-release notes for Forgather. The most recent release is at the top.
 
-- **[1.2.1](v1.2.1.md)** — May 2026. Docs-only patch: top-level
-  `README.md` retargeted at the local-LLM / hobbyist / limited-hardware
-  audience; News history moved into this release-notes tree.
+- **[1.3.0](v1.3.0.md)** — December 2026. Headline is DiLoCo as a
+  first-class run mode: `forgather submit --diloco`, server-scheduled
+  parameter server and workers, shared-memory / collective / gRPC sync
+  backends, streaming and async DiLoCo, a global token budget, and
+  multi-node + pipeline-parallel composition. Measured to beat DDP on eval
+  loss at 1x and 11x Chinchilla in `small-llm`. Also includes:
+    - an AI agent assistant in the web UI;
+    - a server-centric CLI (`forgather submit` / `forgather job`);
+    - multi-model inference and an inference-server registry;
+    - docs search (keyword / vector / hybrid);
+    - CPU-only support and the `./fgd` Docker front-end;
+    - a pinned dependency stack (transformers 5.24.1).
 - **[1.2.0](v1.2.0.md)** — May 2026. Headline is multi-node training:
   forgather server in cluster mode, a `forgather cluster` fan-out CLI,
   and TLS / mTLS across all three servers. Also includes:
@@ -36,9 +45,11 @@ restructured since.
   several drifting older base templates.
 - **Apr 2026** — **Tiny Llama** and **H.P. Lovecraft** tutorials
   rewritten around the v2 templates as README-first (no Jupyter
-  required). Tiny Llama covers the full
+  required). Tiny Llama
+  ([docs](../tutorials/tiny_llama/README.md)) covers the full
   train → monitor → control → eval → inference → export flow;
-  Lovecraft covers long-context fine-tuning with RoPE scaling.
+  Lovecraft ([docs](../tutorials/hp_lovecraft_project/README.md))
+  covers long-context fine-tuning with RoPE scaling.
 - **Mar 2026** — **YaRN** and **Llama-3 style RoPE scaling** in the
   rotary-embeddings module. Configure via `rope_parameters` with
   `rope_type: yarn` or `rope_type: llama3`.

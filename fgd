@@ -1,0 +1,687 @@
+#!/bin/bash
+# fgd — Forgather Docker: build and run Forgather in a container.
+#
+# Usage: ./fgd [--runtime] [--name NAME] <command> [options] [args...]
+#
+# Commands:
+#   build [args...]     Build the image (args go to the build backend;
+#                       try `./fgd build --help`).
+#   server [start] [OPTIONS] [-- server-args...]
+#                       Start the container if needed, run `forgather
+#                       server` in it in the background, and print its URL.
+#                       Configure the server in its config file
+#                       (~/.config/forgather/server/server_config.yaml);
+#                       server-args override it (mainly for debugging). A
+#                       server that is already up is left alone.
+#   server stop         Stop the server (the container keeps running).
+#   server restart [-- server-args...]
+#   server status       Is the server up?
+#   url                 Print the server's URL (with login token).
+#   logs [-f]           Show the server log (-f: follow).
+#   shell               Interactive shell in the container.
+#   exec CMD [ARGS...]  Run a command in the container.
+#   up [OPTIONS]        Create / start the container (no server, no shell).
+#   down                Stop the container (and everything in it).
+#   rm                  Remove the container (stopping it first).
+#   recreate [OPTIONS]  Remove and re-create the container (to change its
+#                       OPTIONS, or to roll forward to a rebuilt image).
+#   tls-init [ARGS...]  Set up TLS (HTTPS) for the server: create a local CA
+#                       and a server certificate, and turn TLS on. Runs
+#                       `forgather tls init ARGS` in the container; the
+#                       certificate covers the auto-detected host names
+#                       and IPs. ARGS: --hostname NAME / --ip IP (extra
+#                       names, repeatable), --force (replace the CA). Then
+#                       restart the server: ./fgd server restart.
+#   status              Container and server state.
+#   help                This text.
+#
+# Global options (before the command):
+#   --runtime           Use the runtime image (default: the dev image).
+#   --dev-image         Use the dev image (when FGD_IMAGE=runtime is set).
+#   --name NAME         Container name (default: forgather-dev-$USER;
+#                       runtime: forgather-server).
+#
+# Container OPTIONS (up / server / recreate). They take effect when the
+# container is created; for an existing one, use `recreate`:
+#   --image TAG         Image to run (dev: forgather-dev:$USER;
+#                       runtime: forgather:latest).
+#   --gpus SPEC         all (default), none, or a device list like 0,1.
+#   --network MODE      host (dev default) or bridge (runtime default).
+#   --bind ADDR         Bridge mode: host address to publish ports on
+#                       (default 127.0.0.1).
+#   --port [ADDR:]HOST:CTR | PORT
+#                       Bridge mode: publish an extra port (repeatable;
+#                       ADDR defaults to the --bind address).
+#   --mount SRC[:DST]   Bind-mount a host path (repeatable; a relative SRC
+#                       is resolved; DST defaults to SRC).
+#   Runtime image only:
+#   --server-port N     Host port for the server (bridge mode; default 8765).
+#   --cluster NAME      Cluster name (use with --network host).
+#   --cluster-address IP
+#                       Address to advertise to cluster peers.
+#   --no-auth           Disable the login token. Trusted LAN only.
+#   --tls-init          Provision TLS on first start (HTTPS).
+#   --insecure          Serve plaintext HTTP. Protected LAN only.
+#                       The runtime server listens on 0.0.0.0 and needs
+#                       one of --tls-init / --insecure (or TLS already in
+#                       its state volume) to start.
+#   --state-volume VOL  Volume or host path for server state
+#                       (default: the forgather-state volume; '' = none).
+#   --hf-cache [PATH]   Share a host HuggingFace cache
+#                       (default PATH: ~/.cache/huggingface).
+#   --dev [PATH]        DEBUG ONLY: mount a clone over the image's source
+#                       (default PATH: this clone).
+#
+# Defaults for any of these can be kept in ~/.config/forgather/docker.env
+# (see docs/getting-started/docker.md); options given here win.
+#
+# Quick start:
+#   ./fgd build && ./fgd server     # then open the printed URL
+#
+# The server listens on 127.0.0.1:8765 over HTTP by default (dev image,
+# host networking: reachable from this machine only). To reach it from
+# other machines over HTTPS:
+#   ./fgd tls-init                  # once
+#   # set `host: 0.0.0.0` under `args:` in
+#   # ~/.config/forgather/server/server_config.yaml, then
+#   ./fgd server restart
+# Browsers warn about the local CA until it is trusted; see
+# `./fgd exec forgather tls trust-system`.
+
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+DOCKER_DIR="${REPO_ROOT}/docker"
+
+# shellcheck source=docker/_lib.sh
+source "${DOCKER_DIR}/_lib.sh"
+lib_load_config
+
+# Settings the backends read. docker.env was loaded above; export what
+# it set and stop the backends from re-reading it, so that options
+# parsed below override it whatever assignment style the file uses.
+SETTINGS=(IMAGE NAME GPUS NETWORK HOST_BIND EXTRA_PORTS EXTRA_MOUNTS PORT
+    HF_CACHE_HOST STATE_VOLUME CLUSTER CLUSTER_ADDRESS NO_AUTH INSECURE TLS_INIT DEV)
+export "${SETTINGS[@]}"
+export FORGATHER_DOCKER_CONFIG=/dev/null
+
+# The backends print a deprecation note when invoked directly; this
+# marks them as called from here.
+export FGD_INTERNAL=1
+
+die() {
+    echo "[fgd] error: $*" >&2
+    exit 2
+}
+
+usage() {
+    sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed -e 's/^# \{0,1\}//'
+}
+
+# ---------- global options ------------------------------------------
+FLAVOR="${FGD_IMAGE:-dev}"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --runtime) FLAVOR=runtime; shift ;;
+        --dev-image) FLAVOR=dev; shift ;;
+        --name) [[ $# -ge 2 ]] || die "--name needs a value"; NAME="$2"; shift 2 ;;
+        --name=*) NAME="${1#--name=}"; shift ;;
+        -h | --help) usage; exit 0 ;;
+        -*) die "unknown option before the command: $1 (container options go after it, e.g. ./fgd up --gpus none)" ;;
+        *) break ;;
+    esac
+done
+case "${FLAVOR}" in
+    dev | runtime) ;;
+    *) die "FGD_IMAGE must be 'dev' or 'runtime' (got '${FLAVOR}')" ;;
+esac
+
+if [[ "${FLAVOR}" == runtime ]]; then
+    RUN="${DOCKER_DIR}/runtime/run.sh"
+    BUILD="${DOCKER_DIR}/runtime/build.sh"
+    NAME="${NAME:-forgather-server}"
+else
+    RUN="${DOCKER_DIR}/run"
+    BUILD="${DOCKER_DIR}/build"
+    NAME="${NAME:-forgather-dev-${USER:-$(id -un)}}"
+fi
+export NAME
+
+CMD="${1:-help}"
+[[ $# -gt 0 ]] && shift
+
+# ---------- container options ---------------------------------------
+# Parse container OPTIONS (see the header) into the settings the
+# backends read. Stops at the first non-option or `--`; the rest is
+# left in REST. CREATE_OPTS records what was given, for the "already
+# exists" warning.
+CREATE_OPTS=()
+REST=()
+STOPPED_AT_SEP=0
+
+# Absolute form of a host path (docker needs absolute bind-mount paths).
+abs_path() {
+    realpath -m -- "$1"
+}
+
+# Mount and port values travel to the backends as space-separated
+# docker arguments, so they can't contain whitespace or glob characters.
+check_word() {
+    [[ "$2" != *[[:space:]*?\[]* ]] || die "$1 value can't contain spaces or glob characters: '$2'"
+}
+
+parse_create_opts() {
+    local opt val spec src dst has_val
+    local port_specs=()
+    STOPPED_AT_SEP=0
+    while [[ $# -gt 0 ]]; do
+        opt="$1"
+        val=""
+        has_val=0
+        case "${opt}" in
+            --*=*) val="${opt#*=}"; opt="${opt%%=*}"; has_val=1 ;;
+        esac
+        case "${opt}" in
+            --image | --gpus | --network | --bind | --port | --mount | \
+                --server-port | --cluster | --cluster-address | --state-volume)
+                if [[ "${has_val}" == 0 ]]; then
+                    [[ $# -ge 2 && "$2" != --* ]] || die "${opt} needs a value"
+                    val="$2"
+                    shift
+                fi
+                ;;
+            --hf-cache | --dev)
+                # Optional value: the next word only when it isn't an option.
+                if [[ "${has_val}" == 0 && $# -ge 2 && "$2" != -* ]]; then
+                    val="$2"
+                    shift
+                fi
+                ;;
+            --no-auth | --tls-init | --insecure)
+                [[ "${has_val}" == 0 ]] || die "${opt} takes no value"
+                ;;
+        esac
+        case "${opt}" in
+            --image) IMAGE="${val}" ;;
+            --gpus)
+                # A bare device list is wrapped the way `docker --gpus`
+                # needs it.
+                if [[ "${val}" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+                    val="\"device=${val}\""
+                fi
+                GPUS="${val}"
+                ;;
+            --network)
+                case "${val}" in host | bridge) ;; *) die "--network must be host or bridge" ;; esac
+                NETWORK="${val}"
+                ;;
+            --bind) HOST_BIND="${val}" ;;
+            --port)
+                check_word --port "${val}"
+                port_specs+=("${val}")
+                ;;
+            --mount)
+                check_word --mount "${val}"
+                src="$(abs_path "${val%%:*}")"
+                dst="${src}"
+                if [[ "${val}" == *:* ]]; then
+                    dst="${val#*:}"
+                    [[ "${dst}" == /* ]] || die "--mount destination must be an absolute path: '${dst}'"
+                fi
+                check_word --mount "${src}"
+                EXTRA_MOUNTS="${EXTRA_MOUNTS:+${EXTRA_MOUNTS} }-v ${src}:${dst}"
+                ;;
+            --server-port | --cluster | --cluster-address | --no-auth | \
+                --tls-init | --insecure | --state-volume | --hf-cache | --dev)
+                [[ "${FLAVOR}" == runtime ]] \
+                    || die "${opt} applies to the runtime image (./fgd --runtime ...); the dev image's server is configured in its config file"
+                case "${opt}" in
+                    --server-port) PORT="${val}" ;;
+                    --cluster) CLUSTER="${val}" ;;
+                    --cluster-address) CLUSTER_ADDRESS="${val}" ;;
+                    --no-auth) NO_AUTH=1 ;;
+                    --tls-init) TLS_INIT=1 ;;
+                    --insecure) INSECURE=1 ;;
+                    --state-volume)
+                        # A path (anything with a slash) is a bind mount;
+                        # a bare word names a docker volume.
+                        if [[ "${val}" == */* ]]; then val="$(abs_path "${val}")"; fi
+                        STATE_VOLUME="${val}"
+                        ;;
+                    --hf-cache) HF_CACHE_HOST="$(abs_path "${val:-${HOME}/.cache/huggingface}")" ;;
+                    --dev) DEV="${val:+$(abs_path "${val}")}"; DEV="${DEV:-1}" ;;
+                esac
+                ;;
+            -h | --help) usage; exit 0 ;;
+            --) shift; STOPPED_AT_SEP=1; break ;;
+            -*) die "unknown option: $1 (see ./fgd help)" ;;
+            *) break ;;
+        esac
+        CREATE_OPTS+=("${opt}")
+        shift
+    done
+    REST=("$@")
+    # A port without an address is published on --bind (default
+    # loopback), like the server's own ports, not on every interface.
+    for spec in ${port_specs[@]+"${port_specs[@]}"}; do
+        # A bare port publishes the same port number.
+        [[ "${spec}" =~ ^[0-9]+(/(tcp|udp))?$ ]] && spec="${spec%%/*}:${spec}"
+        [[ "${spec}" == *:* ]] || die "--port expects [ADDR:]HOST:CONTAINER or PORT, got '${spec}'"
+        [[ "${spec}" == *:*:* ]] || spec="${HOST_BIND:-127.0.0.1}:${spec}"
+        EXTRA_PORTS="${EXTRA_PORTS:+${EXTRA_PORTS} }-p ${spec}"
+    done
+}
+
+# Container options only apply at creation; say so rather than ignore
+# them silently when the container already exists.
+warn_if_exists() {
+    if [[ ${#CREATE_OPTS[@]} -gt 0 && "$(lib_container_state)" != absent ]]; then
+        echo "[fgd] warning: container ${NAME} already exists; container options (${CREATE_OPTS[*]}) only apply when it is created. To apply them, use: ./fgd recreate <options>" >&2
+    fi
+}
+
+# ---------- dev-image server management -----------------------------
+# The dev container's main process is `sleep infinity`, so the server
+# runs as a background `docker exec` with its output in a log file under
+# the (bind-mounted) home directory. A pidfile next to it records the
+# server's in-container PID.
+STATE_DIR="${XDG_STATE_HOME:-${HOME}/.local/state}/forgather"
+SERVER_LOG="${STATE_DIR}/fgd-server-${NAME}.log"
+SERVER_PID="${STATE_DIR}/fgd-server-${NAME}.pid"
+SERVER_ADDR_FILE="${STATE_DIR}/fgd-server-${NAME}.addr"
+CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/forgather"
+TOKEN_FILE="${CONFIG_DIR}/server/auth_token"
+
+# Where forgather keeps its config and TLS state, when overridden on the
+# host: passed to the container so both sides read the same files.
+EXEC_ENV=()
+for v in XDG_CONFIG_HOME FORGATHER_TLS_DIR; do
+    if [[ -n "${!v:-}" ]]; then EXEC_ENV+=(-e "${v}=${!v}"); fi
+done
+
+container_started_at() {
+    docker inspect -f '{{.State.StartedAt}}' "${NAME}" 2> /dev/null
+}
+
+dev_server_pid() {
+    # Print the server's PID if the process from the pidfile is alive in
+    # the container and is a forgather server; fail otherwise.
+    [[ -f "${SERVER_PID}" ]] || return 1
+    [[ "$(lib_container_state)" == running ]] || return 1
+    local pid started
+    read -r pid started < "${SERVER_PID}" 2> /dev/null || return 1
+    [[ "${pid}" =~ ^[0-9]+$ ]] || return 1
+    # PIDs restart when the container does; a pidfile from an earlier
+    # run of the container names some other process.
+    [[ -n "${started}" && "${started}" == "$(container_started_at)" ]] || return 1
+    # `forgather server` execs tools/forgather_server/server.py; match
+    # either form. The bracketed spellings keep the pattern from
+    # matching this probe's own command line.
+    docker exec "${NAME}" sh -c \
+        'tr "\\0" " " < "/proc/$1/cmdline" 2> /dev/null | grep -qE "forgather[ ]server|forgather_server/server[.]py"' \
+        sh "${pid}" 2> /dev/null || return 1
+    echo "${pid}"
+}
+
+# Where the server will listen, resolved the way `forgather server`
+# resolves it: command-line args, then the `args:` block of the server
+# config file (--config PATH, else ~/.config/forgather/server/
+# server_config.yaml), then the built-in defaults. Prints
+# "<host> <port> <host_set>", where host_set is 1 when the host came
+# from the args or the config file rather than the default. Runs in the
+# container, which has the YAML parser.
+server_bind() {
+    docker exec -i "${NAME}" python - "${CONFIG_DIR}/server/server_config.yaml" "$@" << 'PY'
+import sys
+import yaml
+
+default_cfg, argv = sys.argv[1], sys.argv[2:]
+host = port = cfg_path = None
+i = 0
+while i < len(argv):
+    a = argv[i]
+    nxt = argv[i + 1] if i + 1 < len(argv) else None
+    if a in ("-H", "--host"):
+        host, i = nxt, i + 1
+    elif a.startswith("--host="):
+        host = a.split("=", 1)[1]
+    elif a in ("-p", "--port"):
+        port, i = nxt, i + 1
+    elif a.startswith("--port="):
+        port = a.split("=", 1)[1]
+    elif a == "--config":
+        cfg_path, i = nxt, i + 1
+    elif a.startswith("--config="):
+        cfg_path = a.split("=", 1)[1]
+    i += 1
+try:
+    with open(cfg_path or default_cfg) as f:
+        cfg = (yaml.safe_load(f) or {}).get("args") or {}
+except (OSError, yaml.YAMLError, AttributeError):
+    cfg = {}
+if not isinstance(cfg, dict):
+    cfg = {}
+host_set = host is not None or cfg.get("host") is not None
+host = host or cfg.get("host") or "127.0.0.1"
+port = port or cfg.get("port") or 8765
+print(host, port, 1 if host_set else 0)
+PY
+}
+
+# Host to put in a URL for a server bound to $1: a wildcard or
+# loopback bind is reached through this host's loopback.
+url_host() {
+    case "$1" in
+        0.0.0.0 | :: | 127.0.0.1 | localhost | ::1) echo 127.0.0.1 ;;
+        *) echo "$1" ;;
+    esac
+}
+
+server_scheme() {
+    local tls_dir="${FORGATHER_TLS_DIR:-${CONFIG_DIR}/tls}"
+    if [[ -f "${tls_dir}/config.yaml" && -f "${tls_dir}/server.crt" ]] \
+        && grep -q "enabled: true" "${tls_dir}/config.yaml"; then
+        echo https
+    else
+        echo http
+    fi
+}
+
+# True once the server answers its (unauthenticated) health endpoint.
+# Probed from inside the container so it works for any network mode.
+server_healthy() {
+    local url="$1"
+    docker exec "${NAME}" python -c '
+import ssl, sys, urllib.request
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+try:
+    urllib.request.urlopen(sys.argv[1] + "/api/health", timeout=2, context=ctx)
+except Exception:
+    sys.exit(1)
+' "${url}" > /dev/null 2>&1
+}
+
+# The entrypoint installs the bind-mounted clone (editable) when the
+# container is first created, replacing the image's own copy. Wait
+# until `forgather` resolves to the clone before running it.
+wait_for_install() {
+    local repo i
+    repo="$(readlink -f "${REPO_ROOT}")"
+    for ((i = 0; i < 180; i++)); do
+        if docker exec "${NAME}" python -c '
+import importlib.util, pathlib, sys
+spec = importlib.util.find_spec("forgather")
+ok = spec is not None and spec.origin is not None and str(
+    pathlib.Path(spec.origin).resolve()).startswith(sys.argv[1] + "/")
+sys.exit(0 if ok else 1)
+' "${repo}" > /dev/null 2>&1; then
+            return 0
+        fi
+        ((i == 2)) && echo "[fgd] waiting for the container to finish installing forgather..." >&2
+        sleep 1
+    done
+    die "forgather is not available in ${NAME} after 180s; check: docker logs ${NAME}"
+}
+
+dev_print_url() {
+    local base="$1" scheme token
+    scheme="$(server_scheme)"
+    if [[ -f "${TOKEN_FILE}" ]] && token="$(cat "${TOKEN_FILE}")" && [[ -n "${token}" ]]; then
+        cat >&2 << EOF
+
+[fgd] forgather server is up.
+
+  url (clickable):  ${scheme}://${base}/?token=${token}
+  url (plain):      ${scheme}://${base}/
+
+Server log:  ./fgd logs -f
+Stop:        ./fgd server stop
+EOF
+    else
+        cat >&2 << EOF
+
+[fgd] forgather server is up (no auth token file: started with --no-auth?).
+
+  url:  ${scheme}://${base}/
+EOF
+    fi
+}
+
+dev_server_start() {
+    local args=("$@")
+    "${RUN}" --up
+    local pid
+    if pid="$(dev_server_pid)"; then
+        echo "[fgd] server already running (pid ${pid} in ${NAME})" >&2
+        dev_print_url "$(cat "${SERVER_ADDR_FILE}" 2> /dev/null || echo 127.0.0.1:8765)"
+        return 0
+    fi
+    wait_for_install
+    local host port host_set
+    read -r host port host_set < <(server_bind ${args[@]+"${args[@]}"}) \
+        || die "could not read the server config in ${NAME}"
+    local base url
+    base="$(url_host "${host}"):${port}"
+    url="$(server_scheme)://${base}"
+    if server_healthy "${url}"; then
+        echo "[fgd] a forgather server not started by fgd is already answering on ${base}" >&2
+        dev_print_url "${base}"
+        return 0
+    fi
+
+    # Bridge networking only forwards to the container's external
+    # interface, so the server must bind 0.0.0.0 there unless told
+    # otherwise. The server requires TLS for a non-loopback bind; its
+    # startup error (shown below on failure) explains the options. The
+    # default host networking binds loopback and needs neither.
+    local netmode
+    netmode="$(docker inspect -f '{{.HostConfig.NetworkMode}}' "${NAME}")"
+    if [[ "${netmode}" != host && "${host_set}" == 0 ]]; then
+        args=(-H 0.0.0.0 ${args[@]+"${args[@]}"})
+    fi
+
+    # The log carries the login URL (token included): owner-only.
+    (umask 077 && mkdir -p "${STATE_DIR}" && touch "${SERVER_LOG}")
+    chmod 600 "${SERVER_LOG}"
+    echo "${base}" > "${SERVER_ADDR_FILE}"
+    {
+        echo
+        echo "===== $(date -Is) fgd server start: forgather server ${args[*]:-}"
+    } >> "${SERVER_LOG}"
+    # The pidfile records the PID with the container's start time (see
+    # dev_server_pid). `exec` keeps the PID the server's own.
+    docker exec -d -w "${REPO_ROOT}" ${EXEC_ENV[@]+"${EXEC_ENV[@]}"} "${NAME}" bash -lc \
+        'echo "$$ $2" > "$1"; shift 2; log="$1"; shift; exec forgather server "$@" >> "$log" 2>&1' \
+        fgd "${SERVER_PID}" "$(container_started_at)" "${SERVER_LOG}" ${args[@]+"${args[@]}"}
+
+    echo "[fgd] starting forgather server in ${NAME} (log: ${SERVER_LOG})" >&2
+    local i
+    for ((i = 0; i < 90; i++)); do
+        if server_healthy "${url}"; then
+            dev_print_url "${base}"
+            return 0
+        fi
+        if ((i > 3)) && ! dev_server_pid > /dev/null; then
+            echo "[fgd] the server exited during startup; last lines of ${SERVER_LOG}:" >&2
+            tail -n 20 "${SERVER_LOG}" >&2
+            exit 1
+        fi
+        sleep 1
+    done
+    echo "[fgd] the server has not answered after 90s; it may still be starting. Check: ./fgd logs -f" >&2
+    exit 1
+}
+
+dev_server_stop() {
+    local pid
+    if ! pid="$(dev_server_pid)"; then
+        echo "[fgd] no fgd-started server is running in ${NAME}" >&2
+        rm -f "${SERVER_PID}"
+        return 0
+    fi
+    echo "[fgd] stopping server (pid ${pid})" >&2
+    # Signal the process group when there is one (covers a server run
+    # as a child of its launcher), else the process.
+    docker exec "${NAME}" sh -c 'kill -TERM -- "-$1" 2>/dev/null || kill -TERM "$1"' sh "${pid}" 2> /dev/null || true
+    local i
+    for ((i = 0; i < 30; i++)); do
+        dev_server_pid > /dev/null || {
+            rm -f "${SERVER_PID}"
+            return 0
+        }
+        sleep 1
+    done
+    echo "[fgd] server did not exit within 30s; sending SIGKILL" >&2
+    docker exec "${NAME}" sh -c 'kill -KILL -- "-$1" 2>/dev/null || kill -KILL "$1"' sh "${pid}" 2> /dev/null || true
+    rm -f "${SERVER_PID}"
+}
+
+dev_server_status() {
+    local pid
+    if pid="$(dev_server_pid)"; then
+        echo "server:    running (pid ${pid}; log ${SERVER_LOG})"
+    else
+        echo "server:    not running (start with: ./fgd server)"
+    fi
+}
+
+# Split "server" args into an optional action, container options, and
+# the server args that follow `--`.
+parse_server_args() {
+    ACTION=start
+    if [[ $# -gt 0 ]]; then
+        case "$1" in
+            start | stop | restart | status) ACTION="$1"; shift ;;
+        esac
+    fi
+    parse_create_opts "$@"
+    SERVER_ARGS=(${REST[@]+"${REST[@]}"})
+    if [[ ${#SERVER_ARGS[@]} -gt 0 && "${STOPPED_AT_SEP}" == 0 ]]; then
+        die "unexpected argument: ${SERVER_ARGS[0]} (pass forgather server arguments after --)"
+    fi
+}
+
+# ---------- dispatch -----------------------------------------------
+case "${CMD}" in
+    help | -h | --help)
+        usage
+        ;;
+    build)
+        exec "${BUILD}" "$@"
+        ;;
+    up)
+        parse_create_opts "$@"
+        [[ ${#REST[@]} -eq 0 ]] || die "unexpected argument: ${REST[0]}"
+        warn_if_exists
+        if [[ "${FLAVOR}" == runtime ]]; then exec "${RUN}"; fi
+        exec "${RUN}" --up
+        ;;
+    down)
+        exec "${RUN}" --stop
+        ;;
+    rm)
+        exec "${RUN}" --rm
+        ;;
+    recreate)
+        parse_create_opts "$@"
+        [[ ${#REST[@]} -eq 0 ]] || die "unexpected argument: ${REST[0]}"
+        # The backends validate the new settings before removing the
+        # old container.
+        if [[ "${FLAVOR}" == runtime ]]; then exec "${RUN}" --recreate; fi
+        exec "${RUN}" --recreate --no-attach
+        ;;
+    status)
+        "${RUN}" --status
+        if [[ "${FLAVOR}" == dev ]]; then dev_server_status; fi
+        ;;
+    shell)
+        if [[ "${FLAVOR}" == runtime ]]; then exec "${RUN}" --shell; fi
+        exec "${RUN}"
+        ;;
+    exec)
+        [[ $# -gt 0 ]] || die "usage: ./fgd exec CMD [ARGS...]"
+        if [[ "${FLAVOR}" == runtime ]]; then exec "${RUN}" --exec "$@"; fi
+        exec "${RUN}" "$@"
+        ;;
+    server)
+        parse_server_args "$@"
+        [[ "${ACTION}" == start || "${ACTION}" == restart ]] || [[ ${#CREATE_OPTS[@]} -eq 0 ]] \
+            || die "container options apply to server start / restart"
+        warn_if_exists
+        if [[ "${FLAVOR}" == runtime ]]; then
+            [[ ${#SERVER_ARGS[@]} -eq 0 ]] \
+                || die "the runtime image's server is configured with container options (--cluster, --no-auth, ...), set when the container is created; see ./fgd help"
+            case "${ACTION}" in
+                start)
+                    # Creating the container prints the URL banner;
+                    # starting an existing one doesn't.
+                    if [[ "$(lib_container_state)" == absent ]]; then exec "${RUN}"; fi
+                    "${RUN}"
+                    exec "${RUN}" --url
+                    ;;
+                stop) exec "${RUN}" --stop ;;
+                restart) "${RUN}" --stop; "${RUN}"; exec "${RUN}" --url ;;
+                status) exec "${RUN}" --status ;;
+            esac
+        fi
+        case "${ACTION}" in
+            start) dev_server_start ${SERVER_ARGS[@]+"${SERVER_ARGS[@]}"} ;;
+            stop) dev_server_stop ;;
+            restart) dev_server_stop; dev_server_start ${SERVER_ARGS[@]+"${SERVER_ARGS[@]}"} ;;
+            status) dev_server_status ;;
+        esac
+        ;;
+    tls-init)
+        # The certificate's auto-detected names are the container's. With
+        # host networking those are this machine's; under bridge
+        # networking add this machine's name so browsers here match it.
+        if [[ "${FLAVOR}" == runtime ]]; then
+            "${RUN}" > /dev/null
+        else
+            "${RUN}" --up
+            wait_for_install
+        fi
+        tls_args=()
+        if [[ "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "${NAME}")" == bridge ]]; then
+            tls_args=(--hostname "$(hostname)")
+        fi
+        if [[ "${FLAVOR}" == runtime ]]; then
+            "${RUN}" --exec forgather tls init ${tls_args[@]+"${tls_args[@]}"} "$@"
+        else
+            docker exec ${EXEC_ENV[@]+"${EXEC_ENV[@]}"} "${NAME}" forgather tls init ${tls_args[@]+"${tls_args[@]}"} "$@"
+        fi
+        echo
+        if [[ "${FLAVOR}" == runtime ]]; then
+            echo "[fgd] TLS is on. Restart the server to serve HTTPS: ./fgd --runtime server restart"
+        else
+            if dev_server_pid > /dev/null; then
+                echo "[fgd] TLS is on. Restart the server to serve HTTPS: ./fgd server restart"
+            else
+                echo "[fgd] TLS is on. The next ./fgd server serves HTTPS."
+            fi
+            echo "[fgd] To accept connections from other machines, set \`host: 0.0.0.0\` under"
+            echo "[fgd] \`args:\` in ${CONFIG_DIR}/server/server_config.yaml."
+        fi
+        echo "[fgd] Browsers warn about the new CA until it is trusted:"
+        echo "[fgd]   ./fgd exec forgather tls trust-system"
+        ;;
+    url)
+        if [[ "${FLAVOR}" == runtime ]]; then exec "${RUN}" --url; fi
+        dev_server_pid > /dev/null || die "no fgd-started server is running; start one with: ./fgd server"
+        dev_print_url "$(cat "${SERVER_ADDR_FILE}" 2> /dev/null || echo 127.0.0.1:8765)"
+        ;;
+    logs)
+        if [[ "${FLAVOR}" == runtime ]]; then exec "${RUN}" --logs; fi
+        [[ -f "${SERVER_LOG}" ]] || die "no server log yet (${SERVER_LOG}); start a server with: ./fgd server"
+        if [[ "${1:-}" == "-f" ]]; then exec tail -n 100 -F "${SERVER_LOG}"; fi
+        exec tail -n 200 "${SERVER_LOG}"
+        ;;
+    *)
+        echo "[fgd] unknown command: ${CMD}" >&2
+        echo >&2
+        usage >&2
+        exit 2
+        ;;
+esac

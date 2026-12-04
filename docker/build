@@ -1,6 +1,8 @@
 #!/bin/bash
 # Build the Forgather development image.
 #
+# Backend for ./fgd build (the supported interface — `./fgd help`).
+#
 # The dev image is single-user and host-scoped: ``id -u``, ``id -g``,
 # and ``id -un`` are baked into the image as the in-container user's
 # UID/GID/name, so files created inside the container land owned by
@@ -15,27 +17,33 @@
 # moment they start it. Skip this post-step with SKIP_WEBUI_BUILD=1.
 #
 # Usage:
-#   docker/build                       # tag: forgather-dev:<host-user>
-#   docker/build my-tag                # custom tag
-#   docker/build --claude              # also bake in Claude Code (npm global)
-#   docker/build --cpu                 # CPU-only torch (much smaller image,
+#   ./fgd build                       # tag: forgather-dev:<host-user>
+#   ./fgd build my-tag                # custom tag
+#   ./fgd build --claude              # also bake in Claude Code (npm global)
+#   ./fgd build --cpu                 # CPU-only torch (much smaller image,
 #                                      # no nvidia-* libs; for CI / docs /
 #                                      # GPU-less hosts)
-#   docker/build -- --no-cache         # pass extra args to docker build
+#   ./fgd build -- --no-cache         # pass extra args to docker build
 #
 # Flags can be combined with the tag:
-#   docker/build forgather-dev:claude --claude
-#   docker/build --cpu forgather-dev:cpu
-#   docker/build --claude my-tag -- --no-cache
+#   ./fgd build forgather-dev:claude --claude
+#   ./fgd build --cpu forgather-dev:cpu
+#   ./fgd build --claude my-tag -- --no-cache
 #
 # Skip the webui post-step (e.g. you'll iterate on the SPA via
 # `npm run dev` instead of the static dist/):
 #
-#   SKIP_WEBUI_BUILD=1 docker/build
+#   SKIP_WEBUI_BUILD=1 ./fgd build
 
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# Direct invocation is deprecated in favour of the ./fgd front-end,
+# which calls this script with FGD_INTERNAL=1.
+if [[ -z "${FGD_INTERNAL:-}" ]]; then
+    echo "[${0##*/}] note: invoking ${BASH_SOURCE[0]#"${REPO_ROOT}/"} directly is deprecated; use ./fgd (see ./fgd help)" >&2
+fi
 
 # ``--help`` MUST short-circuit before the docker invocation. Without
 # this, ``--help`` falls through into the positional-argument logic
@@ -47,7 +55,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 for tok in "$@"; do
     case "${tok}" in
         -h|--help)
-            sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            sed -n '2,32p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
     esac
@@ -93,7 +101,7 @@ else
     shift || true
 fi
 # Drop a leading "--" separator so callers can pass extra docker args:
-#   docker/build forgather-dev:dinalt -- --progress=plain
+#   ./fgd build forgather-dev:dinalt -- --progress=plain
 if [[ "${1:-}" == "--" ]]; then shift; fi
 
 echo "Building ${TAG}"

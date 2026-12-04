@@ -3,7 +3,8 @@
 Covers both detection paths (config.json hint, state_dict scan) and the
 install helper. Tests use real torchao on tiny synthetic models so we
 don't have to ship pickle fixtures; per-recipe cost is well under a
-second on CPU.
+second. int4-weight-only (tile_packed_to_4d) packs for torch's CUDA
+tinygemm kernel, so its fixtures are bf16 on CUDA and skip without a GPU.
 """
 
 from __future__ import annotations
@@ -25,6 +26,20 @@ from forgather.ml.quantization_detect import (
 # Cached at module scope to avoid running quantize_ once per test.
 _FIXTURES: dict[str, dict] = {}
 
+_CUDA_ONLY_RECIPES = {"int4-weight-only"}
+
+needs_cuda = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() < (8, 0),
+    reason="int4-weight-only (tinygemm) needs a CUDA GPU with SM >= 8.0",
+)
+
+
+def _recipe_param(recipe: str):
+    if recipe in _CUDA_ONLY_RECIPES:
+        return pytest.param(recipe, marks=needs_cuda)
+    return recipe
+
 
 def _state_dict_for(recipe: str) -> dict:
     if recipe in _FIXTURES:
@@ -33,6 +48,8 @@ def _state_dict_for(recipe: str) -> dict:
         torch.nn.Linear(128, 256, bias=False),
         torch.nn.Linear(256, 128, bias=False),
     )
+    if recipe in _CUDA_ONLY_RECIPES:
+        model = model.to(device="cuda", dtype=torch.bfloat16)
     install_torchao_quantization(model, recipe_to_base_config(recipe))
     _FIXTURES[recipe] = model.state_dict()
     return _FIXTURES[recipe]
@@ -42,7 +59,7 @@ def _state_dict_for(recipe: str) -> dict:
     "recipe",
     [
         "int8-dynamic-act-int4-weight",
-        "int4-weight-only",
+        _recipe_param("int4-weight-only"),
         # float8-* skipped: requires SM >= 8.9 to actually convert.
     ],
 )
@@ -134,7 +151,7 @@ def test_detect_unknown_subclass_raises(monkeypatch):
     "recipe",
     [
         "int8-dynamic-act-int4-weight",
-        "int4-weight-only",
+        _recipe_param("int4-weight-only"),
         # float8 omitted: requires SM ≥8.9 to run quantize_, and its
         # state_dict reverse-lookup is intentionally not covered in v1.
     ],
@@ -170,6 +187,9 @@ def test_forward_reverse_roundtrip(recipe: str):
         )
     elif recipe == "int4-weight-only":
         assert reverse.group_size == forward.group_size
+        assert str(reverse.int4_packing_format) == str(
+            forward.int4_packing_format
+        )
 
 
 def test_install_swaps_linear_for_quantized():
@@ -195,3 +215,63 @@ def test_install_swaps_linear_for_quantized():
             has_torchao_artifact = True
             break
     assert has_torchao_artifact, "install did not produce a torchao tensor or module"
+
+
+def test_qat_prepare_config_maps_tile_packing_to_plain():
+    """QAT prepare only accepts plain/preshuffled int4; convert keeps tile."""
+    from forgather.ml.qat_recipes import qat_prepare_config
+
+    base = recipe_to_base_config("int4-weight-only")
+    prepare = qat_prepare_config(base)
+    assert str(base.int4_packing_format) == "tile_packed_to_4d"
+    assert str(prepare.int4_packing_format) == "plain"
+    assert prepare.group_size == base.group_size
+    other = recipe_to_base_config("int8-dynamic-act-int4-weight")
+    assert qat_prepare_config(other) is other
+
+
+def test_install_int4_weight_only_rejects_cpu_fp32():
+    """tile_packed_to_4d needs bf16 on CUDA: fail with an actionable error."""
+    model = torch.nn.Sequential(torch.nn.Linear(128, 128, bias=False))
+    with pytest.raises(ValueError, match="bfloat16 on a CUDA GPU"):
+        install_torchao_quantization(
+            model, recipe_to_base_config("int4-weight-only")
+        )
+
+
+@needs_cuda
+@pytest.mark.parametrize("std", [0.005, 0.01, 0.02, 0.05])
+def test_int4_weight_only_error_matches_unclamped_minmax(std: float):
+    """int4-weight-only quantizes like unclamped per-group min/max.
+
+    torchao's tinygemm qparams clamp group scales to bf16 eps (2**-7),
+    which at typical trained-weight scales (std ~0.01) more than doubles
+    the quantization error; install_torchao_quantization pre-scales to
+    avoid it. Min/max 4-bit quantization of Gaussian weights has a
+    relative error of ~0.10 at every scale.
+    """
+    torch.manual_seed(0)
+    model = torch.nn.Sequential(torch.nn.Linear(1024, 1024, bias=False))
+    model = model.to(device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        model[0].weight.normal_(0, std)
+    w = model[0].weight.detach().float().clone()
+    install_torchao_quantization(model, recipe_to_base_config("int4-weight-only"))
+    assert type(model[0].weight).__name__ == "Int4TilePackedTo4dTensor"
+    eye = torch.eye(1024, device="cuda", dtype=torch.bfloat16)
+    w_deq = model(eye).float().t()
+    rel_err = ((w_deq - w).norm() / w.norm()).item()
+    assert rel_err < 0.11, f"relative weight error {rel_err:.3f} at std={std}"
+
+
+@needs_cuda
+def test_int4_weight_only_restores_skipped_linears_exactly():
+    """Linears torchao leaves unquantized must not keep the pre-scale."""
+    torch.manual_seed(0)
+    # in_features=200 is not a multiple of group_size=128: torchao skips it.
+    model = torch.nn.Sequential(torch.nn.Linear(200, 128, bias=False))
+    model = model.to(device="cuda", dtype=torch.bfloat16)
+    w = model[0].weight.detach().clone()
+    install_torchao_quantization(model, recipe_to_base_config("int4-weight-only"))
+    assert type(model[0].weight).__name__ != "Int4TilePackedTo4dTensor"
+    assert torch.equal(model[0].weight.detach(), w)

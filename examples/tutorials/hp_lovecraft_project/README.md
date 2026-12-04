@@ -240,6 +240,12 @@ dataset_dict: &dataset_dict !singleton:datasets:load_dataset
 # Use a YAML merge to share the common dataset arguments across splits;
 # `fn_kwargs: !var "preprocess_args"` is the critical bit -- the training
 # project injects its `seq_len` through this variable at runtime.
+#
+# `partition_purpose: "train"` / `"eval"` distinguishes how each split
+# is partitioned across DDP / DiLoCo workers. Train is the
+# parameter-update split; eval / test are replicated across DiLoCo
+# hosts (every host runs the full eval; metrics averaged). See
+# `docs/trainers/diloco.md` for the full validity matrix.
 
 [train_dataset]
 train_dataset: &train_dataset !singleton:forgather.ml.datasets:preprocess_dataset@train_dataset
@@ -249,18 +255,21 @@ train_dataset: &train_dataset !singleton:forgather.ml.datasets:preprocess_datase
         map_fn: *map_function
     dataset: *train_dataset_split
     desc: "Tokenizing train"
+    partition_purpose: "train"
 
 [eval_dataset]
 eval_dataset: &eval_dataset !singleton:forgather.ml.datasets:preprocess_dataset@eval_dataset
     <<: *common_dataset_args
     dataset: *validation_dataset_split
     desc: "Tokenizing validation"
+    partition_purpose: "eval"
 
 [test_dataset]
 test_dataset: &test_dataset !singleton:forgather.ml.datasets:preprocess_dataset@test_dataset
     <<: *common_dataset_args
     dataset: *validation_dataset_split
     desc: "Tokenizing test"
+    partition_purpose: "eval"
 
 [dynamic_args]
     == super()
@@ -779,18 +788,24 @@ A few quick inference experiments that are fun to run after training:
 
 ## Monitoring and Control
 
-Forgather has a control interface for monitoring and safely stopping
-running jobs. Prefer this over Ctrl-C, which can leave worker processes
-hanging (especially for pipeline-parallel runs).
+`forgather job` monitors and safely stops any training run that exposes a
+control endpoint, as long as the forgather server is running (typically on
+the same host): the server discovers the trainer's endpoint and relays
+commands to it. This includes a plain foreground `forgather train` -- you
+don't need `--schedule`. (`forgather job` does require a running server;
+`--schedule` or `forgather submit` is only for when you also want the
+scheduler to queue and manage the run.) Prefer `forgather job stop` over
+Ctrl-C, which can leave worker processes hanging (especially for
+pipeline-parallel runs).
 
 ```bash
-forgather control list                 # discover running jobs
-forgather control status JOB_ID        # inspect a specific job
-forgather control save JOB_ID          # force checkpoint save
-forgather control stop JOB_ID          # graceful stop (saves a final checkpoint)
-forgather control save-stop JOB_ID     # save then exit
-forgather control abort JOB_ID         # kill without saving
-forgather control cleanup              # prune dead job endpoint files
+forgather job list                 # discover controllable jobs
+forgather job status JOB_ID        # inspect a specific job
+forgather job save JOB_ID          # force checkpoint save
+forgather job stop JOB_ID          # graceful stop (saves a final checkpoint)
+forgather job save-stop JOB_ID     # save then exit
+forgather job abort JOB_ID         # kill without saving
+forgather job cleanup              # prune terminal job records
 ```
 
 ### Training dashboards
@@ -861,7 +876,7 @@ optimizer: &optimizer !partial:torchao.optim:AdamW4bit
 The auto-decay trigger is derived from `ns.total_steps` and
 `ns.annealing_steps`; override the annealing budget via `--annealing-tokens`
 (millions), or force an early decay at any step with
-`forgather control save` followed by `--start-annealing` on resume.
+`forgather job save` followed by `--start-annealing` on resume.
 
 ### Push to Llama-2-7B for the highest context
 

@@ -444,7 +444,7 @@ SPLIT = "train[:100]"
 def _try_arrow_wrapper():
     try:
         ds = fast_load_iterable_dataset(
-            "wikitext", name="wikitext-2-raw-v1", split="train[:200]"
+            "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:200]"
         )
     except Exception as exc:  # pragma: no cover - network/cache absent
         pytest.skip(f"Arrow backend unavailable: {exc}")

@@ -8,7 +8,7 @@
 # nvidia-container-toolkit (`docker run --gpus all ...`).
 #
 # This image is intentionally NOT user-agnostic — it's a dev container
-# scoped to the operator who built it. ``docker/build.sh`` bakes the
+# scoped to the operator who built it. ``./fgd build`` bakes the
 # host user's name/UID/GID directly into the image via build args, so
 # files created inside the container land owned by the same identity
 # on the host clone, with no runtime usermod / gosu / privilege-drop
@@ -17,11 +17,11 @@
 # $FORGATHER_REPO and the container will install it editable on first
 # start.
 #
-# See `docker/build.sh` and `docker/run.sh` for convenience wrappers.
+# Build and run it with `./fgd` (repo root): `./fgd build`, `./fgd server`.
 
 FROM ubuntu:24.04
 
-# Host user identity, baked in at build time. ``docker/build.sh``
+# Host user identity, baked in at build time. ``./fgd build``
 # overrides these with the host operator's actual values
 # (``id -u`` / ``id -g`` / ``id -un``); the defaults below are
 # placeholders that let ``docker build`` work without the wrapper.
@@ -31,7 +31,7 @@ ARG USER_GID=1000
 ARG VENV_DIR=/opt/forgather/venv
 # Set to 1 to install Claude Code (the CLI agent from Anthropic) into
 # the image at /usr/bin/claude. Off by default — opt in via
-# ``docker/build.sh --claude``. Tooling-only convenience for
+# ``./fgd build --claude``. Tooling-only convenience for
 # developers who use Claude Code; production builds shouldn't need
 # it. Installed globally so the in-container user can invoke ``claude``.
 ARG INSTALL_CLAUDE=0
@@ -124,7 +124,7 @@ RUN UV_INSTALL_DIR=/usr/local/bin /tmp/uv-install.sh \
 # ---------------------------------------------------------------------------
 # Optionally install Claude Code (Anthropic's CLI agent) so developers
 # who use it don't have to re-install on every image rebuild. Off by
-# default; enable via ``docker/build.sh --claude`` (sets
+# default; enable via ``./fgd build --claude`` (sets
 # ``--build-arg INSTALL_CLAUDE=1``). Lands at /usr/bin/claude (npm
 # global), world-executable so the in-container user can invoke it.
 # ---------------------------------------------------------------------------
@@ -136,7 +136,7 @@ RUN if [ "${INSTALL_CLAUDE}" = "1" ]; then \
 
 # ---------------------------------------------------------------------------
 # Create the in-container user with the host operator's UID/GID/name
-# (passed in via build args from ``docker/build.sh``) *before* we
+# (passed in via build args from ``./fgd build``) *before* we
 # build the venv, so all venv files (~thousands, dominated by
 # PyTorch) are owned by the same identity as the host user from the
 # start — no runtime usermod, no recursive chown, no gosu drop, no
@@ -248,29 +248,15 @@ RUN --mount=type=cache,target=/root/.cache/uv,uid=${USER_UID},gid=${USER_GID},sh
     && rm -rf /tmp/src
 
 # Recommended: cut-cross-entropy from source for bf16/fp16 numerical
-# stability (see docs/getting-started). The pip release lacks the
-# accum_e_fp32 / accum_c_fp32 features Forgather relies on. Replaces
-# the cut-cross-entropy 25.1.1 wheel installed via pyproject.toml
-# above.
+# stability (see docs/getting-started). The PyPI release (25.1.1) lacks
+# the accum_e_fp32 / accum_c_fp32 features Forgather relies on.
+# Replaces the 25.1.1 wheel installed via pyproject.toml above.
+# Pinned to the 25.9.3 version-bump commit so upstream pushes can't
+# change the build; bump deliberately.
 RUN --mount=type=cache,target=/root/.cache/uv,uid=${USER_UID},gid=${USER_GID},sharing=locked \
     export UV_CACHE_DIR=/root/.cache/uv \
     && uv pip install --python ${VENV_DIR}/bin/python \
-        "cut-cross-entropy @ git+https://github.com/apple/ml-cross-entropy.git"
-
-# TensorBoard <= 2.20.0 imports `pkg_resources` at module load,
-# but setuptools 82 (Feb 2026) removed pkg_resources entirely.
-# Result: `tensorboard --bind_all` exits with
-# `ModuleNotFoundError: No module named 'pkg_resources'`.
-#
-# Upstream fixed this on master (tensorflow/tensorboard@29f809f4)
-# by switching to `importlib.metadata` + `packaging`, but no
-# tensorboard release contains the fix yet. Backport the patch
-# in-place against the installed package — the patch script is
-# idempotent and fails loudly if the pre-patch text has moved
-# (i.e. tensorboard was upgraded to a release containing the
-# fix, in which case drop both this RUN and the patch script).
-RUN --mount=type=bind,source=docker/patches/fix_tensorboard_pkg_resources.py,target=/tmp/fix_tb.py \
-    ${VENV_DIR}/bin/python /tmp/fix_tb.py
+        "cut-cross-entropy @ git+https://github.com/apple/ml-cross-entropy.git@b7a02791b234e187b524fb1dba6a812d521b203a"
 
 # Switch back to root for the system-wide /etc/profile.d edits and
 # the entrypoint COPY into /usr/local/bin.
@@ -308,7 +294,7 @@ RUN printf '%s\n' \
         'then ctrl-click the printed http://localhost:8765/?token=...' \
         'link to open it in your host browser (the token gates auth).' \
         '' \
-        'Networking: docker/run.sh defaults to --network host, so' \
+        'Networking: ./fgd defaults to --network host, so' \
         'services bound to 127.0.0.1 inside the container are' \
         'reachable from the host browser as-is. If you launched with' \
         'NETWORK=bridge, every service must bind 0.0.0.0 instead' \

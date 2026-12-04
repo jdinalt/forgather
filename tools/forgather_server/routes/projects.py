@@ -4,14 +4,26 @@ import logging
 import mimetypes
 import os
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Response
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 
-from .. import config_ops, discovery
+from .. import config_ops, discovery, meta_templates
+from .. import paths as fs_paths
 from .. import search_roots as sr
+
+
+def _enforce_fs_root(path) -> None:
+    """403 if the path isn't under the configured fs-root allowlist."""
+    if fs_paths.is_path_in_fs_root(path):
+        return
+    raise HTTPException(
+        status_code=403,
+        detail=f"path is outside the configured filesystem roots: {path}",
+    )
+
 
 log = logging.getLogger("forgather_server.projects")
 router = APIRouter(tags=["projects"])
@@ -76,6 +88,7 @@ def list_projects():
 @router.get("/project", response_model=ProjectInfoModel)
 def get_project(project_dir: str):
     """Detailed info for a single project (full config list + errors)."""
+    _enforce_fs_root(project_dir)
     info = discovery.load_project_info(project_dir)
     if info.parse_error and not info.configs:
         raise HTTPException(status_code=404, detail=info.parse_error)
@@ -89,6 +102,7 @@ def get_project_readme(project_dir: str):
     Returns 404 with a clear detail if README.md does not exist.
     Only the canonical filename ``README.md`` is accepted — no case variants.
     """
+    _enforce_fs_root(project_dir)
     readme = Path(project_dir) / "README.md"
     if not readme.exists() or not readme.is_file():
         raise HTTPException(
@@ -116,6 +130,7 @@ def get_project_asset(project_dir: str, asset: str):
     - Target must be a regular file (not a symlink, not a directory).
     - File size is limited to 50 MiB.
     """
+    _enforce_fs_root(project_dir)
     # Guard: asset must be relative
     if os.path.isabs(asset):
         raise HTTPException(
@@ -194,10 +209,48 @@ class NewTemplateRequest(BaseModel):
     project_dir: str
     kind: str  # "config" | "template"
     name: str
+    # Optional scaffold to seed the new file from. ``meta_template`` is the
+    # id returned by ``GET /project/meta-templates`` (e.g.
+    # ``datasets/huggingface/with_config``). ``values`` supplies the form
+    # fields declared by that meta-template's manifest. When both are
+    # absent the new file is created empty, matching legacy behavior.
+    meta_template: Optional[str] = None
+    values: Optional[Dict[str, Any]] = None
 
 
 class NewTemplateResponse(BaseModel):
     path: str
+
+
+class MetaFieldModel(BaseModel):
+    name: str
+    label: str = ""
+    description: str = ""
+    placeholder: str = ""
+    default: Optional[str] = None
+    required: bool = False
+    picker: str = ""
+
+
+class MetaTemplateModel(BaseModel):
+    id: str
+    title: str
+    summary: str = ""
+    description: str = ""
+    target_kind: str = "config"
+    fields: List[MetaFieldModel] = []
+
+
+class MetaCategoryModel(BaseModel):
+    name: str
+    title: str
+    summary: str = ""
+    description: str = ""
+    templates: List[MetaTemplateModel] = []
+    children: List["MetaCategoryModel"] = []
+
+
+MetaCategoryModel.model_rebuild()
 
 
 class TemplatePathsModel(BaseModel):
@@ -213,7 +266,13 @@ class NewProjectRequest(BaseModel):
     config_prefix: str = "configs"
     default_config: str = "default.yaml"
     project_dir_name: Optional[str] = None
+    # The new project's default config is seeded from one of three sources,
+    # picked by the New Project modal's "Starting point" tri-state. At most
+    # one of ``copy_from`` and ``meta_template`` may be set; both unset
+    # falls through to the CLI's built-in empty stub.
     copy_from: Optional[str] = None
+    meta_template: Optional[str] = None
+    values: Optional[Dict[str, Any]] = None
 
 
 class NewProjectResponse(BaseModel):
@@ -264,6 +323,7 @@ def new_workspace(req: NewWorkspaceRequest):
         raise HTTPException(status_code=400, detail="forgather_dir is required")
 
     parent = os.path.abspath(req.parent_dir)
+    _enforce_fs_root(parent)
     if not os.path.isdir(parent):
         raise HTTPException(
             status_code=400, detail=f"parent_dir is not a directory: {parent}"
@@ -385,6 +445,7 @@ def init_workspace_here(req: InitWorkspaceRequest):
         raise HTTPException(status_code=400, detail="forgather_dir is required")
 
     workspace_dir = os.path.abspath(req.workspace_dir)
+    _enforce_fs_root(workspace_dir)
     if not os.path.isdir(workspace_dir):
         raise HTTPException(
             status_code=400,
@@ -460,62 +521,32 @@ def new_project(req: NewProjectRequest):
     can right-click any workspace they can see, and `discovery.py` treats
     "workspace" as anything with a `forgather_workspace/` sibling.
     """
-    from types import SimpleNamespace
+    from .. import project_ops
 
-    from forgather.cli.project import project_create_cmd
-
-    if not req.name.strip():
-        raise HTTPException(status_code=400, detail="name is required")
-    if not req.description.strip():
-        raise HTTPException(status_code=400, detail="description is required")
-
-    # Allow nested project_dir_name (``a/b/c``) so the user can place the
-    # new project inside an existing subdirectory of the workspace —
-    # ``project_create_cmd`` calls ``os.makedirs`` which already creates
-    # intermediate parents. Reject only obvious traversal.
-    project_dir_name = req.project_dir_name or req.name.replace(" ", "_").lower()
-    if not project_dir_name:
-        raise HTTPException(status_code=400, detail="empty project_dir_name")
-    if os.path.isabs(project_dir_name):
-        raise HTTPException(status_code=400, detail="project_dir_name must be relative")
-    parts = project_dir_name.replace("\\", "/").strip("/").split("/")
-    if any(p in ("", "..", ".") for p in parts):
-        raise HTTPException(
-            status_code=400, detail="project_dir_name has invalid path segments"
-        )
-
-    workspace_dir = os.path.abspath(req.workspace_dir)
-    target_dir = os.path.abspath(os.path.join(workspace_dir, *parts))
-    if os.path.commonpath([workspace_dir, target_dir]) != workspace_dir:
-        raise HTTPException(
-            status_code=400, detail="project_dir_name escapes workspace_dir"
-        )
-    if os.path.exists(target_dir):
-        raise HTTPException(
-            status_code=409,
-            detail=f"already exists: {target_dir}",
-        )
-    if req.copy_from and not os.path.isfile(req.copy_from):
-        raise HTTPException(
-            status_code=400,
-            detail=f"copy_from is not a file: {req.copy_from}",
-        )
-
-    args = SimpleNamespace(
-        project_dir=req.workspace_dir,
-        project_dir_name=req.project_dir_name,
-        name=req.name,
-        description=req.description,
-        config_prefix=req.config_prefix or "configs",
-        default_config=req.default_config or "default.yaml",
-        copy_from=req.copy_from,
-    )
     try:
-        rc = project_create_cmd(args)
+        target_dir = project_ops.create_project(
+            workspace_dir=req.workspace_dir,
+            name=req.name,
+            description=req.description,
+            project_dir_name=req.project_dir_name,
+            config_prefix=req.config_prefix,
+            default_config=req.default_config,
+            copy_from=req.copy_from,
+            meta_template=req.meta_template,
+            values=req.values,
+        )
+    except meta_templates.MissingFieldsError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=f"meta-template not found: {e}")
+    except FileExistsError as e:
+        raise HTTPException(status_code=409, detail=f"already exists: {e}")
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
-    if rc not in (0, None):
-        raise HTTPException(status_code=500, detail=f"project_create_cmd returned {rc}")
     return NewProjectResponse(project_dir=target_dir)
 
 
@@ -523,6 +554,7 @@ def new_project(req: NewProjectRequest):
 def get_project_template_paths(project_dir: str):
     """Resolved templates and configs directory for the project — used by
     the New Config / New Template modal to render a live target path."""
+    _enforce_fs_root(project_dir)
     try:
         paths = config_ops.project_template_paths(project_dir)
     except Exception as e:
@@ -536,20 +568,82 @@ def get_project_template_paths(project_dir: str):
 
 @router.post("/project/new-template", response_model=NewTemplateResponse)
 def new_project_template(req: NewTemplateRequest):
-    """Create an empty template (or config) file in the project's
-    templates directory. ``kind="config"`` lands under the configured
+    """Create a template (or config) file in the project's templates
+    directory. ``kind="config"`` lands under the configured
     ``config_prefix`` subdir; ``kind="template"`` lands at the templates
-    root. Returns the absolute path so the caller can open it.
+    root. When ``meta_template`` is supplied, the file is seeded from
+    that scaffold rendered against ``values``; otherwise it is created
+    empty. Returns the absolute path so the caller can open it.
     """
+    _enforce_fs_root(req.project_dir)
     try:
-        path = config_ops.new_template_file(req.project_dir, req.kind, req.name)
+        path = config_ops.new_template_file(
+            req.project_dir,
+            req.kind,
+            req.name,
+            meta_template=req.meta_template,
+            values=req.values,
+        )
     except FileExistsError as e:
         raise HTTPException(status_code=409, detail=f"already exists: {e}")
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=f"meta-template not found: {e}")
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
     return NewTemplateResponse(path=path)
+
+
+def _meta_template_to_model(mt: meta_templates.MetaTemplate) -> MetaTemplateModel:
+    return MetaTemplateModel(
+        id=mt.id,
+        title=mt.title,
+        summary=mt.summary,
+        description=mt.description,
+        target_kind=mt.target_kind,
+        fields=[
+            MetaFieldModel(
+                name=fd.name,
+                label=fd.label,
+                description=fd.description,
+                placeholder=fd.placeholder,
+                default=fd.default,
+                required=fd.required,
+                picker=fd.picker,
+            )
+            for fd in mt.fields
+        ],
+    )
+
+
+def _meta_category_to_model(cat: meta_templates.MetaCategory) -> MetaCategoryModel:
+    return MetaCategoryModel(
+        name=cat.name,
+        title=cat.title,
+        summary=cat.summary,
+        description=cat.description,
+        templates=[_meta_template_to_model(t) for t in cat.templates],
+        children=[_meta_category_to_model(c) for c in cat.children],
+    )
+
+
+@router.get("/project/meta-templates", response_model=List[MetaCategoryModel])
+def list_meta_templates():
+    """Enumerate scaffolds from ``templatelib/meta/`` as a tree.
+
+    Top-level entries are the children of ``templatelib/meta/`` — typically
+    Datasets, Models, Trainers, etc. Each node may contain both
+    ``templates`` (leaves the user can pick) and ``children`` (sub-groups);
+    the webui renders them as a collapsible tree, common cases at the
+    top of a category, exotic ones nested below.
+
+    Independent of any project — meta-templates ship with the framework
+    and don't depend on the project's search path. The endpoint takes no
+    arguments today; the project parameter would only be needed if we
+    later let projects contribute their own meta-templates.
+    """
+    return [_meta_category_to_model(c) for c in meta_templates.discover()]
 
 
 @router.get("/project/templates", response_model=List[TemplateGroupModel])
@@ -561,6 +655,7 @@ def list_project_templates(project_dir: str):
     Templates resolvable through multiple search paths are attributed to
     the first match (Jinja first-match resolution order).
     """
+    _enforce_fs_root(project_dir)
     try:
         groups = config_ops.list_project_templates(project_dir)
     except Exception as e:

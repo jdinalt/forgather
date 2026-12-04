@@ -11,6 +11,8 @@ from forgather.meta_config import MetaConfig
 from forgather.project import Project
 from forgather.user_config import eval_search_paths
 
+from .eval_args import eval_script_args_to_job_params, forward_eval_script_args
+
 
 def _forgather_dir() -> str:
     """Locate the forgather repo root. Walk up from this file until we find
@@ -96,15 +98,27 @@ def show_cmd(args):
 
 
 def test_cmd(args):
-    if getattr(args, "enqueue", False):
+    from . import submit_orch
+
+    # --enqueue is the legacy spelling of --schedule.
+    if getattr(args, "enqueue", False) and not getattr(args, "schedule", False):
+        print("note: --enqueue is deprecated; use --schedule.", file=sys.stderr)
+    schedule = getattr(args, "schedule", False) or getattr(args, "enqueue", False)
+    local_only = getattr(args, "local_only", False)
+
+    if schedule and not local_only:
         if args.devices:
             print(
-                "error: --enqueue and --devices are mutually exclusive (server picks GPUs)",
+                "error: --schedule and --devices are mutually exclusive "
+                "(the scheduler picks GPUs)",
                 file=sys.stderr,
             )
             raise SystemExit(1)
         if args.dry_run:
-            print("error: --dry-run is not meaningful with --enqueue", file=sys.stderr)
+            print(
+                "error: --dry-run is not meaningful with --schedule",
+                file=sys.stderr,
+            )
             raise SystemExit(1)
 
     forgather_dir = _forgather_dir()
@@ -115,44 +129,48 @@ def test_cmd(args):
         raise SystemExit(f"Error: {e}")
     model_path = _resolve_model_path(args)
 
-    if getattr(args, "enqueue", False):
-        job_params = {
-            "eval_project": project_dir,
-            "eval_template": template,
-            "model_path": model_path,
-            "trainer": args.trainer,
-            "max_steps": args.max_steps,
-            "dtype": args.dtype,
-            "attn_implementation": args.attn_implementation,
-            "compile": bool(args.compile),
-        }
-        if args.batch_size is not None:
-            job_params["batch_size"] = args.batch_size
-        if args.max_length is not None:
-            job_params["max_length"] = args.max_length
-        if args.checkpoint:
-            job_params["checkpoint_path"] = args.checkpoint
-        if args.no_checkpoint:
-            job_params["no_checkpoint"] = True
-        if args.output_dir:
-            job_params["output_dir"] = args.output_dir
-        from .server_client import ServerClient, ServerUnreachable
+    if schedule:
+        from .server_client import ServerUnreachable
 
-        client = ServerClient.from_args(args)
         try:
-            item = client.enqueue_job(
-                project_dir=project_dir,
-                config=template,
-                job_type="eval",
-                job_params=job_params,
-                requested_gpus=1,
-                priority=args.priority,
-            )
+            client = submit_orch.use_orchestrator(args)
         except ServerUnreachable as e:
             print(str(e), file=sys.stderr)
             raise SystemExit(1)
-        print(f"queued: {item['queue_id']} ({args.name}, priority={item['priority']})")
-        return
+        if client is not None:
+            job_params = {
+                "eval_project": project_dir,
+                "eval_template": template,
+                "model_path": model_path,
+                **eval_script_args_to_job_params(args),
+            }
+            try:
+                dataset_source = submit_orch.resolve_dataset_source(client, args)
+            except ValueError as e:
+                print(str(e), file=sys.stderr)
+                raise SystemExit(1)
+            try:
+                item = submit_orch.submit_single(
+                    client,
+                    project_dir=project_dir,
+                    config=template,
+                    dynamic_args=None,
+                    requested_gpus=1,
+                    priority=args.priority,
+                    dataset_source=dataset_source,
+                    job_type="eval",
+                    job_params=job_params,
+                )
+            except (ServerUnreachable, RuntimeError) as e:
+                print(str(e), file=sys.stderr)
+                raise SystemExit(1)
+            queue_id = item["queue_id"]
+            if getattr(args, "foreground", False):
+                submit_orch.attach_submitted(client, queue_id)
+            else:
+                print(f"queued: {queue_id} ({args.name}, priority={item['priority']})")
+            return
+        # client is None → fall through to the foreground path.
 
     eval_script = os.path.join(forgather_dir, "scripts", "eval_script.py")
 
@@ -163,11 +181,34 @@ def test_cmd(args):
     if args.trainer == "simple":
         cmd = [sys.executable, eval_script]
     else:
+        # torchrun's "gpu" sentinel asks the launcher to count visible
+        # CUDA devices. On a host with none (CPU-only torch build,
+        # --gpus none under docker, ...) it aborts immediately with
+        # "invalid literal for int() with base 10: 'gpu'". Mirror the
+        # train CLI's fallback: drop to nproc=1 with a warning so
+        # `forgather eval test --trainer ddp` keeps working for CPU
+        # debugging. Operators with multiple GPUs still get "gpu".
+        try:
+            import torch
+
+            cuda_visible = torch.cuda.is_available() and torch.cuda.device_count() > 0
+        except (ImportError, RuntimeError):
+            cuda_visible = False
+        nproc = "gpu"
+        if not cuda_visible:
+            print(
+                "warning: --trainer %s wants --nproc-per-node 'gpu' but no"
+                " CUDA device is visible; falling back to nproc-per-node 1."
+                " (For purely CPU eval, '--trainer simple' skips torchrun"
+                " entirely.)" % args.trainer,
+                file=sys.stderr,
+            )
+            nproc = "1"
         cmd = [
             "torchrun",
             "--standalone",
             "--nproc-per-node",
-            "gpu",
+            nproc,
             eval_script,
         ]
 
@@ -179,28 +220,9 @@ def test_cmd(args):
             template,
             "--model",
             model_path,
-            "--trainer",
-            args.trainer,
-            "--dtype",
-            args.dtype,
-            "--attn-implementation",
-            args.attn_implementation,
-            "--max-steps",
-            str(args.max_steps),
         ]
     )
-    if args.batch_size is not None:
-        cmd.extend(["--batch-size", str(args.batch_size)])
-    if args.max_length is not None:
-        cmd.extend(["--max-length", str(args.max_length)])
-    if args.checkpoint:
-        cmd.extend(["--checkpoint", args.checkpoint])
-    if args.no_checkpoint:
-        cmd.append("--no-checkpoint")
-    if args.compile:
-        cmd.append("--compile")
-    if args.output_dir:
-        cmd.extend(["--output-dir", args.output_dir])
+    cmd.extend(forward_eval_script_args(args))
 
     print(" ".join(cmd))
     if args.dry_run:

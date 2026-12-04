@@ -1,7 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, CheckpointEntry, ConfigInfo, EvalEntry, ProjectInfo } from "./api";
+import {
+  api,
+  CheckpointEntry,
+  ConfigInfo,
+  EvalEntry,
+  ProjectInfo,
+  ServiceStatus,
+} from "./api";
 import { getAutoWatchTty } from "./autoWatch";
+import { useDemoMode, useServerVersion } from "./demoMode";
 import { ContextMenu } from "./components/ContextMenu";
 import { ProjectTree } from "./components/ProjectTree";
 import { ConfigViewer } from "./components/ConfigViewer";
@@ -13,10 +21,11 @@ import { InferenceModal } from "./components/InferenceModal";
 import { DatasetServerModal } from "./components/DatasetServerModal";
 import { InferencePanel } from "./components/InferencePanel";
 import { DatasetsPanel } from "./components/DatasetsPanel";
+import { DiLoCoPanel } from "./components/DiLoCoPanel";
+import { DiLoCoServerModal } from "./components/DiLoCoServerModal";
 import type { SelectedLeaf } from "./components/DatasetsExploreTab";
 import { JobsPanel } from "./components/JobsPanel";
 import { ServicesPanel } from "./components/ServicesPanel";
-import { QueuePanel } from "./components/QueuePanel";
 import { LogDetailPanel } from "./components/LogDetailPanel";
 import { CheckpointDetailPanel } from "./components/CheckpointDetailPanel";
 import { EvalDetailPanel } from "./components/EvalDetailPanel";
@@ -30,6 +39,10 @@ import { FilesPanel } from "./components/FilesPanel";
 import { FilesTree } from "./components/FilesTree";
 import { SearchRootsPanel } from "./components/SearchRootsPanel";
 import { ShutdownModal } from "./components/ShutdownModal";
+import { AgentPanel } from "./components/AgentPanel";
+import { AgentSidebarPanel } from "./components/AgentSidebarPanel";
+import { AgentSettingsModal } from "./components/AgentSettingsModal";
+import { useAgent } from "./useAgent";
 import { useFilesState } from "./files-state";
 
 type View =
@@ -39,9 +52,10 @@ type View =
   | "gpus"
   | "cluster"
   | "jobs"
-  | "queue"
   | "inference"
-  | "datasets";
+  | "datasets"
+  | "diloco"
+  | "agent";
 export type ConfigTab = "info" | "pp" | "code" | "graph" | "templates" | "debug";
 
 // View metadata. "GPUs" is always the local node's GPU panel; "Nodes"
@@ -57,10 +71,11 @@ const VIEWS: { id: View; label: string; icon: string; clusterOnly?: boolean }[] 
     { id: "edit", label: "Edit", icon: "✎" },
     { id: "docs", label: "Docs", icon: "📚" },
     { id: "gpus", label: "GPUs", icon: "🖥" },
-    { id: "queue", label: "Queue", icon: "📋" },
     { id: "jobs", label: "Jobs", icon: "⚙" },
     { id: "inference", label: "Inference", icon: "🔮" },
     { id: "datasets", label: "Datasets", icon: "🗂" },
+    { id: "diloco", label: "DiLoCo", icon: "🧩" },
+    { id: "agent", label: "Agent", icon: "🤖" },
   ];
 
 // A window glyph with a left-biased vertical divider — represents the
@@ -207,6 +222,8 @@ export type Selection =
     };
 
 export default function App() {
+  const demoMode = useDemoMode();
+  const serverVersion = useServerVersion();
   const [view, setView] = useState<View>("docs");
   const [selected, setSelected] = useState<Selection>(null);
   // Tab state lives here so opening a project can both pick its default
@@ -223,6 +240,26 @@ export default function App() {
       e.preventDefault();
       e.stopPropagation();
       setSidebarCollapsed((c) => !c);
+    };
+    window.addEventListener("keydown", onKey, { capture: true });
+    return () =>
+      window.removeEventListener("keydown", onKey, { capture: true } as any);
+  }, []);
+  // Shared agent controller — one conversation feeding both the right
+  // sidebar and the full "Agent" view. Collapsed by default so the right
+  // rail doesn't eat canvas width until the user opens it. Ctrl+J / Cmd+J
+  // toggles it (distinct from the left sidebar's Ctrl+B).
+  const agent = useAgent();
+  const [agentSidebarCollapsed, setAgentSidebarCollapsed] = useState(true);
+  const [agentSettingsOpen, setAgentSettingsOpen] = useState(false);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      if (e.altKey || e.shiftKey) return;
+      if (e.key !== "j" && e.key !== "J") return;
+      e.preventDefault();
+      e.stopPropagation();
+      setAgentSidebarCollapsed((c) => !c);
     };
     window.addEventListener("keydown", onKey, { capture: true });
     return () =>
@@ -274,6 +311,24 @@ export default function App() {
   const [searchRootsOpen, setSearchRootsOpen] = useState(false);
   const [projectsOpen, setProjectsOpen] = useState(false);
   const [filesOpen, setFilesOpen] = useState(false);
+  // Reveal-in-Files plumbing. ProjectTree's "Reveal in Files" menu
+  // item calls revealInFiles(path); we forward a {path, nonce} to
+  // FilesTree, which expands ancestors and selects the row. The nonce
+  // lets the same path be revealed twice in a row — equality on path
+  // alone wouldn't fire useEffect a second time.
+  const [revealRequest, setRevealRequest] = useState<
+    { path: string; nonce: number } | null
+  >(null);
+  const revealInFiles = useCallback((path: string) => {
+    setFilesOpen(true);
+    setRevealRequest({ path, nonce: Date.now() });
+  }, []);
+  // Reveal-in-Projects plumbing: when the agent creates a workspace /
+  // project / config, expand the Projects tree down to (and select) the new
+  // item, the same end state a user lands in after creating one via a modal.
+  const [projectsReveal, setProjectsReveal] = useState<
+    { path: string; nonce: number } | null
+  >(null);
   const [viewsOpen, setViewsOpen] = useState(true);
   // Cluster sidebar group — collapsed by default to keep the sidebar
   // tidy on first paint; hidden entirely when standalone.
@@ -282,6 +337,14 @@ export default function App() {
   const [datasetServerOpen, setDatasetServerOpen] = useState(false);
   const [tensorboardOpen, setTensorboardOpen] = useState(false);
   const [mkdocsOpen, setMkdocsOpen] = useState(false);
+  const [dilocoServerOpen, setDilocoServerOpen] = useState(false);
+  // Edit-service state: when set, the matching modal is rendered in
+  // edit mode pre-populated from this service's args. Single piece of
+  // state — only one edit modal is open at a time. Dispatched from
+  // ServicesPanel's right-click menu / pencil button.
+  const [editingService, setEditingService] = useState<ServiceStatus | null>(
+    null,
+  );
   const [convertOpen, setConvertOpen] = useState(false);
   const [finalizeOpen, setFinalizeOpen] = useState(false);
   const [updateOpen, setUpdateOpen] = useState(false);
@@ -300,6 +363,31 @@ export default function App() {
   const filesApi = useFilesState();
   const qc = useQueryClient();
 
+  // When the agent creates a workspace / project / config, mirror the
+  // user-driven create: refresh the Projects tree (and the Files browse
+  // cache), open the Projects section, and reveal/expand to the new item.
+  const lastArtifact = agent.lastArtifact;
+  useEffect(() => {
+    if (!lastArtifact) return;
+    qc.invalidateQueries({ queryKey: ["projects"] });
+    qc.invalidateQueries({ queryKey: ["fs-browse"], exact: false });
+    setProjectsOpen(true);
+    setProjectsReveal({ path: lastArtifact.path, nonce: lastArtifact.nonce });
+  }, [lastArtifact, qc]);
+
+  // The agent's reveal_in_ui tool: point the user at a path it located, in
+  // either the Projects tree or the file explorer.
+  const lastReveal = agent.lastReveal;
+  useEffect(() => {
+    if (!lastReveal) return;
+    if (lastReveal.where === "files") {
+      revealInFiles(lastReveal.path);
+    } else {
+      setProjectsOpen(true);
+      setProjectsReveal({ path: lastReveal.path, nonce: lastReveal.nonce });
+    }
+  }, [lastReveal, revealInFiles]);
+
   // Cross-view dataset preselect: the Cluster view's Datasets tab and
   // the Datasets view's Servers tab both surface row clicks that
   // should land the user in Datasets → Explore with the chosen leaf
@@ -316,6 +404,76 @@ export default function App() {
   // Stable identity so the Explore tab's preselect-consume effect
   // doesn't see a new callback on every App render.
   const clearPendingExplore = useCallback(() => setPendingExplore(null), []);
+
+  // Cross-section: "Analyze…" item on a Datasets cell context menu
+  // sends the cell's full text to the Inference > Analyze tab and
+  // kicks off scoring. ``key`` is a render-stable nonce that lets the
+  // analyze panel's effect distinguish a fresh request from a stale
+  // re-render — without it, switching tabs and back would re-trigger.
+  const [pendingAnalyze, setPendingAnalyze] = useState<
+    { text: string; key: number } | null
+  >(null);
+  const analyzeText = useCallback((text: string) => {
+    setPendingAnalyze({ text, key: Date.now() });
+    setView("inference");
+  }, []);
+  // Stable identity so the analyze panel's consume-effect doesn't see
+  // a new callback on every App render. Mirrors clearPendingExplore.
+  const clearPendingAnalyze = useCallback(
+    () => setPendingAnalyze(null),
+    [],
+  );
+
+  // Cross-section: "Open in Inference / Datasets" buttons on the Jobs
+  // view's inference / dataset-server cards. Drop the user into the
+  // matching panel with the row pre-selected — saves the
+  // navigate-then-click-the-same-server dance. ``key`` is a fresh
+  // nonce so the consume-effect can dedup against stale renders, same
+  // pattern as pendingExplore / pendingAnalyze. The id is the Job's
+  // stable ``id`` (also the queue_id for server-launched jobs), which
+  // is what InferenceModelPanel keys its picker rows on and what
+  // DatasetServersTab keys ``selected`` on via ``queue_id``.
+  const [pendingInferenceServer, setPendingInferenceServer] = useState<
+    { jobId: string; baseUrl: string; key: number } | null
+  >(null);
+  const openInferenceServer = useCallback(
+    (jobId: string, baseUrl: string) => {
+      setPendingInferenceServer({ jobId, baseUrl, key: Date.now() });
+      setView("inference");
+    },
+    [],
+  );
+  const clearPendingInferenceServer = useCallback(
+    () => setPendingInferenceServer(null),
+    [],
+  );
+
+  const [pendingDatasetServer, setPendingDatasetServer] = useState<
+    { queueId: string; key: number } | null
+  >(null);
+  const openDatasetServer = useCallback((queueId: string) => {
+    setPendingDatasetServer({ queueId, key: Date.now() });
+    setView("datasets");
+  }, []);
+  const clearPendingDatasetServer = useCallback(
+    () => setPendingDatasetServer(null),
+    [],
+  );
+
+  // Same pattern for the DiLoCo view: a Job card's "Open in DiLoCo"
+  // button stamps a pending queueId, the panel reads it once, then
+  // calls clear so the auto-pick logic resumes.
+  const [pendingDiLoCoServer, setPendingDiLoCoServer] = useState<
+    { queueId: string; key: number } | null
+  >(null);
+  const openDiLoCoServer = useCallback((queueId: string) => {
+    setPendingDiLoCoServer({ queueId, key: Date.now() });
+    setView("diloco");
+  }, []);
+  const clearPendingDiLoCoServer = useCallback(
+    () => setPendingDiLoCoServer(null),
+    [],
+  );
 
   // Wired into every submit modal's onSubmitted prop. Reads the sticky
   // localStorage preference at submit time so a stale toggle from an earlier
@@ -413,16 +571,29 @@ export default function App() {
     },
     [docsPath],
   );
+  // Home button: jump to the landing page (docsPath = null resolves the root
+  // doc). Pushed onto the back-stack like any navigation, so Back returns to
+  // where you were rather than the trek the user would otherwise face.
+  const docsHome = useCallback(() => {
+    if (docsPath === null) return; // already home
+    const scrollTop = readDocsScrollTop();
+    setDocsBackStack((s) => [
+      ...s,
+      { kind: "doc", path: docsPath, scrollTop },
+    ]);
+    setDocsPath(null);
+    setPendingDocsScroll(null);
+  }, [docsPath]);
 
   const schedQ = useQuery({
     queryKey: ["scheduler-status"],
     queryFn: api.schedulerStatus,
     refetchInterval: 3000,
   });
-  // Sidebar count pills for the Queue and Jobs view entries. Share the
-  // same query keys as QueuePanel / JobsPanel so the data is deduped:
-  // when those views are open the polling already pays for itself,
-  // and when they're closed we still want a heartbeat so the pills
+  // Sidebar count pills for the Jobs view entry (which now also hosts the
+  // queue). Share the same query keys as QueueSection / JobsPanel so the
+  // data is deduped: when the view is open the polling already pays for
+  // itself, and when it's closed we still want a heartbeat so the pills
   // stay current. Refetch cadence here matches the panels' own.
   const queueCountQ = useQuery({
     queryKey: ["queue"],
@@ -472,13 +643,11 @@ export default function App() {
   const queuedCount = queueCountQ.data?.length ?? 0;
   const runningCount = (jobsCountQ.data ?? []).filter((j) => j.alive).length;
   const nodesCount = clusterMembersQ.data?.members.length ?? 0;
-  const viewCounts: Partial<Record<View, number>> = {
-    queue: queuedCount,
-    jobs: runningCount,
-    // The peer count belongs on the "Nodes" sidebar group (see
-    // below) rather than on the "Cluster" view — the group is the
-    // list of nodes, so it's the natural place to surface the count.
-  };
+  // The Jobs entry shows two distinct pills — queued (neutral) and running
+  // (accent) — rather than one number, since the merged view now holds
+  // both states and conflating them into a sum would be misleading. The
+  // peer count belongs on the "Nodes" sidebar group (see below) rather
+  // than on the "Cluster" view — the group is the list of nodes.
   // Cluster-only views (currently just "cluster") are filtered out of
   // the sidebar in standalone mode.
   const visibleViews = VIEWS.filter((v) => clusterActive || !v.clusterOnly);
@@ -568,9 +737,8 @@ export default function App() {
   // (nicer rendering + search). All Tools entries share the same shape;
   // the per-tool variation is just the doc relpath and the mkdocs slug.
   /** A single extra menu item, rendered above "Help…". Tool-specific
-   *  affordances (e.g. "Edit Configuration…" for the dataset server)
-   *  use this to attach lightweight one-shot actions without growing
-   *  the per-tool surface area further. */
+   *  affordances use this slot to attach lightweight one-shot actions
+   *  without growing the per-tool surface area further. */
   interface ToolExtraMenuItem {
     label: string;
     onChoose: () => void | Promise<void>;
@@ -741,29 +909,8 @@ export default function App() {
     // Filled in for entries under "Services" — the backend service
     // type each launcher creates instances of. Used to fan out the
     // configured-service list under the matching launcher row.
-    serviceType?: "inference" | "dataset" | "tensorboard" | "mkdocs";
+    serviceType?: "inference" | "dataset" | "tensorboard" | "mkdocs" | "diloco";
   }
-
-  // Build "Edit Configuration…" for the dataset server. Creates the
-  // commented stub if it doesn't exist, then opens it in the editor.
-  // Errors surface via window.alert — same fallback the FilesTree's
-  // file-create path uses.
-  const onEditDatasetServerConfig = useCallback(async () => {
-    try {
-      const { path } = await api.ensureDatasetServerConfigStub();
-      openFileForEdit(path);
-    } catch (e) {
-      window.alert(
-        `Could not create / open dataset_server config: ${
-          e instanceof Error ? e.message : String(e)
-        }`,
-      );
-    }
-    // openFileForEdit isn't memoized but is stable across renders in
-    // practice; we don't include it in deps to avoid recreating the
-    // callback on every render — and the closure captures the latest
-    // implementation via filesApi/setView regardless.
-  }, []);
 
   // Long-running spawned processes the operator wants to launch and
   // then forget about (inference, datasets, dashboards). Split out from
@@ -788,12 +935,6 @@ export default function App() {
       onOpen: () => setDatasetServerOpen(true),
       docRelpath: "tools/dataset_server/README.md",
       mkdocsSlug: "tools/dataset_server/",
-      extraItems: [
-        {
-          label: "Edit Configuration…",
-          onChoose: onEditDatasetServerConfig,
-        },
-      ],
       serviceType: "dataset",
     },
     {
@@ -814,6 +955,16 @@ export default function App() {
       docRelpath: "docs/guides/mkdocs.md",
       mkdocsSlug: "guides/mkdocs/",
       serviceType: "mkdocs",
+    },
+    {
+      icon: "🧩",
+      label: "DiLoCo…",
+      title:
+        "Start a DiLoCo parameter server. CPU-only, long-lived; holds global model parameters and accepts pseudo-gradient submissions from workers over HTTP.",
+      onOpen: () => setDilocoServerOpen(true),
+      docRelpath: "docs/trainers/diloco.md",
+      mkdocsSlug: "trainers/diloco/",
+      serviceType: "diloco",
     },
   ];
 
@@ -856,7 +1007,13 @@ export default function App() {
   ];
 
   return (
-    <div className={"app" + (sidebarCollapsed ? " sidebar-collapsed" : "")}>
+    <div
+      className={
+        "app" +
+        (sidebarCollapsed ? " sidebar-collapsed" : "") +
+        (demoMode ? " demo-mode" : "")
+      }
+    >
       {/*
         Both the collapsed strip and the expanded layout stay mounted so
         ProjectTree's local expansion state (which workspaces / projects /
@@ -874,6 +1031,16 @@ export default function App() {
           >
             <SidebarIcon />
           </button>
+          {demoMode && (
+            <span
+              className="sidebar-header-demo-chip sidebar-header-demo-chip-collapsed"
+              role="status"
+              aria-label="Read-only demo mode"
+              title="Read-only demo mode — mutating actions are blocked. Expand the sidebar for details."
+            >
+              DEMO
+            </span>
+          )}
           <nav className="sidebar-views icon-only">
             {visibleViews.map((v) => (
               <button
@@ -908,6 +1075,32 @@ export default function App() {
             title="Right-click for help"
           >
             <h1>Forgather Server</h1>
+            {serverVersion && (
+              <span
+                className="sidebar-header-version"
+                title={`Forgather ${serverVersion}`}
+              >
+                v{serverVersion}
+              </span>
+            )}
+            {demoMode && (
+              <span
+                className="sidebar-header-demo-chip"
+                role="status"
+                aria-label={
+                  "Read-only demo mode is active. Mutating actions " +
+                  "(file edits, job submission, server admin) are " +
+                  "blocked; read-only browsing still works."
+                }
+                title={
+                  "This server is running with --demo: mutating actions " +
+                  "(file edits, job submission, server admin, etc.) are " +
+                  "blocked. Read-only browsing still works."
+                }
+              >
+                DEMO MODE
+              </span>
+            )}
             <div className="sidebar-header-actions">
               <button
                 className="sidebar-toggle"
@@ -966,7 +1159,6 @@ export default function App() {
             <summary>Views</summary>
             <nav className="sidebar-views">
               {visibleViews.map((v) => {
-                const count = viewCounts[v.id];
                 return (
                   <button
                     key={v.id}
@@ -975,49 +1167,26 @@ export default function App() {
                   >
                     <span className="view-icon">{v.icon}</span>
                     <span className="view-label">{v.label}</span>
-                    {count != null && count > 0 && (
-                      <span className="badge">{count}</span>
+                    {v.id === "jobs" && queuedCount > 0 && (
+                      <span
+                        className="badge"
+                        title={`${queuedCount} queued`}
+                      >
+                        {queuedCount}
+                      </span>
+                    )}
+                    {v.id === "jobs" && runningCount > 0 && (
+                      <span
+                        className="badge badge-running"
+                        title={`${runningCount} running`}
+                      >
+                        {runningCount}
+                      </span>
                     )}
                   </button>
                 );
               })}
             </nav>
-          </details>
-
-          <details
-            className="sidebar-tools"
-            open={toolsOpen}
-            onToggle={(e) =>
-              setToolsOpen((e.target as HTMLDetailsElement).open)
-            }
-          >
-            <summary>Tools</summary>
-            <div className="sidebar-tools-body">
-              {TOOLS.map((tool) => (
-                <button
-                  key={tool.label}
-                  className="sidebar-tool-btn"
-                  onClick={tool.onOpen}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    setToolHelpMenu({
-                      x: e.clientX,
-                      y: e.clientY,
-                      docRelpath: tool.docRelpath,
-                      mkdocsSlug: tool.mkdocsSlug,
-                      label: tool.label,
-                      extraItems: tool.extraItems,
-                    });
-                  }}
-                  title={tool.title}
-                >
-                  {tool.icon} {tool.label}
-                </button>
-              ))}
-              <div className="sidebar-tools-hint muted">
-                Right-click any tool for help.
-              </div>
-            </div>
           </details>
 
           <details
@@ -1093,6 +1262,7 @@ export default function App() {
                         <ServicesPanel
                           filterType={t!}
                           onSwitchView={(v) => setView(v)}
+                          onEditService={setEditingService}
                         />
                       </div>
                     )}
@@ -1101,6 +1271,42 @@ export default function App() {
               })}
               <div className="sidebar-tools-hint muted">
                 Right-click any service for help.
+              </div>
+            </div>
+          </details>
+
+          <details
+            className="sidebar-tools"
+            open={toolsOpen}
+            onToggle={(e) =>
+              setToolsOpen((e.target as HTMLDetailsElement).open)
+            }
+          >
+            <summary>Tools</summary>
+            <div className="sidebar-tools-body">
+              {TOOLS.map((tool) => (
+                <button
+                  key={tool.label}
+                  className="sidebar-tool-btn"
+                  onClick={tool.onOpen}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    setToolHelpMenu({
+                      x: e.clientX,
+                      y: e.clientY,
+                      docRelpath: tool.docRelpath,
+                      mkdocsSlug: tool.mkdocsSlug,
+                      label: tool.label,
+                      extraItems: tool.extraItems,
+                    });
+                  }}
+                  title={tool.title}
+                >
+                  {tool.icon} {tool.label}
+                </button>
+              ))}
+              <div className="sidebar-tools-hint muted">
+                Right-click any tool for help.
               </div>
             </div>
           </details>
@@ -1141,6 +1347,8 @@ export default function App() {
                 setSelection={setSelectionAndGoToProjects}
                 onEditTemplate={openFileForEdit}
                 onJobSubmitted={onJobSubmitted}
+                onRevealInFiles={revealInFiles}
+                revealRequest={projectsReveal}
               />
             </div>
           </details>
@@ -1159,6 +1367,7 @@ export default function App() {
                 onOpenFile={openFileForEdit}
                 onDropPath={filesApi.dropPath}
                 onOpenDoc={openDocs}
+                revealRequest={revealRequest}
               />
             </div>
           </details>
@@ -1181,11 +1390,13 @@ export default function App() {
                 (schedEnabled ? "running" : "paused")
               }
               onClick={() => toggleSched.mutate(!schedEnabled)}
-              disabled={toggleSched.isPending || schedQ.isLoading}
+              disabled={demoMode || toggleSched.isPending || schedQ.isLoading}
               title={
-                schedEnabled
-                  ? "Scheduler running — click to pause"
-                  : "Scheduler paused — click to run"
+                demoMode
+                  ? "Read-only demo mode — scheduler controls are disabled"
+                  : schedEnabled
+                    ? "Scheduler running — click to pause"
+                    : "Scheduler paused — click to run"
               }
               aria-label={schedEnabled ? "Pause scheduler" : "Run scheduler"}
             >
@@ -1194,11 +1405,13 @@ export default function App() {
             <button
               className="sidebar-footer-gear"
               onClick={restartServer}
-              disabled={restarting || shuttingDown}
+              disabled={demoMode || restarting || shuttingDown}
               title={
-                restarting
-                  ? "Waiting for the server to come back up…"
-                  : "Restart the forgather server (running jobs survive)"
+                demoMode
+                  ? "Read-only demo mode — server restart is disabled"
+                  : restarting
+                    ? "Waiting for the server to come back up…"
+                    : "Restart the forgather server (running jobs survive)"
               }
               aria-label="Restart server"
             >
@@ -1207,29 +1420,33 @@ export default function App() {
             <button
               className="sidebar-footer-gear"
               onClick={() => setShutdownOpen(true)}
-              disabled={shuttingDown || restarting}
+              disabled={demoMode || shuttingDown || restarting}
               title={
-                shuttingDown
-                  ? "Shutdown in progress…"
-                  : "Shutdown the forgather server"
+                demoMode
+                  ? "Read-only demo mode — server shutdown is disabled"
+                  : shuttingDown
+                    ? "Shutdown in progress…"
+                    : "Shutdown the forgather server"
               }
               aria-label="Shutdown server"
             >
               <PowerIcon />
             </button>
-            <button
-              className="sidebar-footer-gear"
-              onClick={openServerConfig}
-              disabled={!serverConfigQ.data?.path}
-              title={
-                serverConfigQ.data?.path
-                  ? `Open server config: ${serverConfigQ.data.path}`
-                  : "Server config path unavailable"
-              }
-              aria-label="Open server config"
-            >
-              <GearIcon />
-            </button>
+            {!demoMode && (
+              <button
+                className="sidebar-footer-gear"
+                onClick={openServerConfig}
+                disabled={!serverConfigQ.data?.path}
+                title={
+                  serverConfigQ.data?.path
+                    ? `Open server config: ${serverConfigQ.data.path}`
+                    : "Server config path unavailable"
+                }
+                aria-label="Open server config"
+              >
+                <GearIcon />
+              </button>
+            )}
           </div>
         </div>
       </aside>
@@ -1307,6 +1524,7 @@ export default function App() {
             onEdit={openFileForEdit}
             canGoBack={docsBackStack.length > 0}
             onBack={docsBack}
+            onHome={docsHome}
             restoreScrollTop={pendingDocsScroll}
             onScrollRestored={() => setPendingDocsScroll(null)}
           />
@@ -1332,19 +1550,21 @@ export default function App() {
           <JobsPanel
             autoWatchJobId={autoWatchJobId}
             onAutoWatchConsumed={() => setAutoWatchJobId(null)}
+            onOpenInferenceServer={openInferenceServer}
+            onOpenDatasetServer={openDatasetServer}
+            onOpenDiLoCoServer={openDiLoCoServer}
           />
-        </div>
-        <div
-          className="view-panel"
-          style={view === "queue" ? undefined : { display: "none" }}
-        >
-          <QueuePanel />
         </div>
         <div
           className="view-panel"
           style={view === "inference" ? undefined : { display: "none" }}
         >
-          <InferencePanel />
+          <InferencePanel
+            pendingAnalyze={pendingAnalyze}
+            onAnalyzeConsumed={clearPendingAnalyze}
+            pendingServerPick={pendingInferenceServer}
+            onServerPickConsumed={clearPendingInferenceServer}
+          />
         </div>
         <div
           className="view-panel"
@@ -1354,9 +1574,67 @@ export default function App() {
             pendingExplore={pendingExplore}
             onPreselectConsumed={clearPendingExplore}
             onOpenInExplore={openInExplore}
+            onAnalyzeText={analyzeText}
+            pendingServerPick={pendingDatasetServer}
+            onServerPickConsumed={clearPendingDatasetServer}
+          />
+        </div>
+        <div
+          className="view-panel"
+          style={view === "diloco" ? undefined : { display: "none" }}
+        >
+          <DiLoCoPanel
+            pendingServerPick={pendingDiLoCoServer}
+            onServerPickConsumed={clearPendingDiLoCoServer}
+            onEditService={setEditingService}
+          />
+        </div>
+        <div
+          className="view-panel"
+          style={view === "agent" ? undefined : { display: "none" }}
+        >
+          <AgentPanel
+            agent={agent}
+            onOpenSettings={() => setAgentSettingsOpen(true)}
+            onOpenDoc={openDocs}
+            repoRoot={repoRootQ.data?.repo_root}
           />
         </div>
       </div>
+
+      {/* Right sidebar: compact agent thread. Shares the controller with the
+          full Agent view, so an action proposed here can be approved there. */}
+      <aside className={"agent-sidebar" + (agentSidebarCollapsed ? " collapsed" : "")}>
+        {agentSidebarCollapsed ? (
+          <button
+            className="agent-sidebar-reveal"
+            title="Open agent (Ctrl+J)"
+            aria-label="Open agent"
+            onClick={() => setAgentSidebarCollapsed(false)}
+          >
+            🤖
+          </button>
+        ) : (
+          <AgentSidebarPanel
+            agent={agent}
+            onOpenFull={() => setView("agent")}
+            onOpenSettings={() => setAgentSettingsOpen(true)}
+            onCollapse={() => setAgentSidebarCollapsed(true)}
+            onOpenDoc={openDocs}
+            repoRoot={repoRootQ.data?.repo_root}
+          />
+        )}
+      </aside>
+
+      {agentSettingsOpen && (
+        <AgentSettingsModal
+          onClose={() => setAgentSettingsOpen(false)}
+          onChanged={() => {
+            agent.refreshStatus();
+            agent.refreshProfiles();
+          }}
+        />
+      )}
 
       {startServerOpen && (
         <InferenceModal
@@ -1388,6 +1666,75 @@ export default function App() {
           onClose={() => setMkdocsOpen(false)}
           onSubmitted={onJobSubmitted}
           onServiceCreated={expandServicesCategory}
+        />
+      )}
+      {dilocoServerOpen && (
+        <DiLoCoServerModal
+          onClose={() => setDilocoServerOpen(false)}
+          onSubmitted={onJobSubmitted}
+          onServiceCreated={expandServicesCategory}
+        />
+      )}
+      {/* Edit-service modals — same components as the create-mode mounts
+          above, but routed via editingService.type. Only one renders at a
+          time because only one type matches. */}
+      {editingService && editingService.service.type === "inference" && (
+        <InferenceModal
+          checkpointPath={null}
+          editingService={{
+            name: editingService.service.name,
+            enabled: editingService.service.enabled,
+            running: editingService.running,
+            args: editingService.service.args,
+          }}
+          onClose={() => setEditingService(null)}
+        />
+      )}
+      {editingService && editingService.service.type === "dataset" && (
+        <DatasetServerModal
+          editingService={{
+            name: editingService.service.name,
+            enabled: editingService.service.enabled,
+            running: editingService.running,
+            args: editingService.service.args,
+          }}
+          onClose={() => setEditingService(null)}
+        />
+      )}
+      {editingService && editingService.service.type === "tensorboard" && (
+        <TensorBoardModal
+          global
+          initialLogdir=""
+          initialWindowTitle=""
+          editingService={{
+            name: editingService.service.name,
+            enabled: editingService.service.enabled,
+            running: editingService.running,
+            args: editingService.service.args,
+          }}
+          onClose={() => setEditingService(null)}
+        />
+      )}
+      {editingService && editingService.service.type === "mkdocs" && (
+        <MkDocsModal
+          editingService={{
+            name: editingService.service.name,
+            enabled: editingService.service.enabled,
+            running: editingService.running,
+            args: editingService.service.args,
+          }}
+          onClose={() => setEditingService(null)}
+        />
+      )}
+      {editingService && editingService.service.type === "diloco" && (
+        <DiLoCoServerModal
+          editingService={{
+            name: editingService.service.name,
+            enabled: editingService.service.enabled,
+            running: editingService.running,
+            args: editingService.service.args,
+          }}
+          onClose={() => setEditingService(null)}
         />
       )}
       {shutdownOpen && (

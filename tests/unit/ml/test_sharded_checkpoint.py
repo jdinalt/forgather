@@ -523,6 +523,53 @@ class TestMakeShardDictionaries(unittest.TestCase):
         result = _make_shard_dictionaries(weight_map, {})
         self.assertEqual(result, {})
 
+    def test_preserves_state_dict_iteration_order(self):
+        """Regression for #44.
+
+        _make_shard_dictionaries used to iterate
+        ``_intersect_weight_map(...)``, which returned a ``set`` —
+        iteration order was hash-based, so the per-shard tensor order
+        was undefined and the resulting safetensors index file came
+        out shuffled. That ordering scramble was the upstream cause
+        of the DiLoCoServer optimizer-state corruption fixed by #45.
+
+        Starts with the real-life key names from the live model where
+        the crash was first observed (2026-05-26 bringup). String hashes
+        are randomized per process (PYTHONHASHSEED), so a handful of
+        keys keeps its insertion order under set iteration in a few
+        percent of runs; the full multi-layer key set below makes that
+        vanishingly unlikely, so the test exercises the bug every run.
+        """
+        names = ["causal_lm.input_encoder.embedding.weight"]
+        for layer in range(8):
+            prefix = f"causal_lm.layer_stack.layers.{layer}"
+            names += [
+                f"{prefix}.feedforward.up_proj.weight",
+                f"{prefix}.feedforward.gate_proj.weight",
+                f"{prefix}.feedforward.down_proj.weight",
+                f"{prefix}.attention.query_linear.weight",
+                f"{prefix}.attention.key_linear.weight",
+                f"{prefix}.attention.value_linear.weight",
+                f"{prefix}.attention.output_linear.weight",
+            ]
+        # Sanity check on the test fixture: these keys must reorder
+        # under set iteration, otherwise the test wouldn't actually
+        # exercise the bug.
+        assert list(set(names)) != names, (
+            "Test fixture's keys did not reorder under set iteration; "
+            "the test would not exercise the #44 regression."
+        )
+
+        weight_map = {n: "shard1.bin" for n in names}
+        state_dict = {n: torch.zeros(2) for n in names}
+        result = _make_shard_dictionaries(weight_map, state_dict)
+        self.assertEqual(
+            list(result["shard1.bin"].keys()),
+            names,
+            "weight order in the per-shard dict must follow the input "
+            "state_dict's iteration order, not weight_map / hash order",
+        )
+
 
 class TestGetCheckpointMetadata(unittest.TestCase):
     """Test get_checkpoint_metadata function."""
@@ -1304,6 +1351,132 @@ class TestSafetensorsTiedWeights(unittest.TestCase):
         model2.lm_head.weight = model2.embedding.weight
         self.assertIs(model2.lm_head.weight, model2.embedding.weight)
         torch.testing.assert_close(model2.embedding.weight, model.embedding.weight)
+
+
+class TestLoadCheckpointWithTiedWeights(unittest.TestCase):
+    """load_checkpoint must accept HF-style deduplicated tied weights.
+
+    Regression: Gemma3 and other HF models with tied embedding/lm_head store
+    only ``model.embed_tokens.weight`` in safetensors; ``lm_head.weight`` is
+    omitted. Strict-mode load_state_dict would reject this without the
+    tied-alias synthesis in ``load_checkpoint``.
+    """
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _write_deduped_safetensors(self, model, omit_key):
+        from safetensors.torch import save_file
+
+        state_dict = {k: v for k, v in model.state_dict().items() if k != omit_key}
+        path = os.path.join(self.tmpdir, SAFE_WEIGHTS_NAME)
+        save_file(state_dict, path)
+
+    def test_single_file_safetensors_strict_load(self):
+        """Single-file safetensors with deduped tied weight loads under strict=True."""
+        source = TiedModel()
+        with torch.no_grad():
+            source.embedding.weight.normal_()
+        self._write_deduped_safetensors(source, omit_key="lm_head.weight")
+
+        target = TiedModel()
+        # Sanity: target's lm_head.weight starts different from source.
+        self.assertFalse(
+            torch.allclose(target.embedding.weight, source.embedding.weight)
+        )
+
+        load_checkpoint(self.tmpdir, target, device="cpu", strict=True)
+
+        torch.testing.assert_close(target.embedding.weight, source.embedding.weight)
+        # Tied storage is preserved through copy_-mode load_state_dict.
+        self.assertIs(target.lm_head.weight, target.embedding.weight)
+
+    def test_sharded_safetensors_strict_load(self):
+        """Sharded safetensors with deduped tied weight loads under strict=True."""
+        from safetensors.torch import save_file
+
+        source = TiedModel()
+        with torch.no_grad():
+            source.embedding.weight.normal_()
+
+        # Write an HF-style sharded index where lm_head.weight is omitted.
+        deduped = {
+            k: v for k, v in source.state_dict().items() if k != "lm_head.weight"
+        }
+        index = make_shard_index([deduped], safetensors=True)
+        with open(os.path.join(self.tmpdir, SAFE_WEIGHTS_INDEX_NAME), "w") as f:
+            json.dump(index, f)
+        shard_file = next(iter(set(index["weight_map"].values())))
+        save_file(deduped, os.path.join(self.tmpdir, shard_file))
+
+        target = TiedModel()
+        load_checkpoint(self.tmpdir, target, device="cpu", strict=True)
+
+        torch.testing.assert_close(target.embedding.weight, source.embedding.weight)
+        self.assertIs(target.lm_head.weight, target.embedding.weight)
+
+    def test_genuinely_missing_key_still_fails(self):
+        """Untied keys missing from the checkpoint must still trigger strict-mode failure."""
+        from safetensors.torch import save_file
+
+        # Save a checkpoint with only one of SimpleModel's four params.
+        sd = {"linear1.weight": torch.randn(5, 10)}
+        save_file(sd, os.path.join(self.tmpdir, SAFE_WEIGHTS_NAME))
+
+        target = SimpleModel()
+        with self.assertRaises(Exception):
+            load_checkpoint(self.tmpdir, target, device="cpu", strict=True)
+
+    def test_sharded_genuinely_missing_key_still_fails(self):
+        """Sharded variant: untied missing keys must still raise under strict."""
+        from safetensors.torch import save_file
+
+        sd = {"linear1.weight": torch.randn(5, 10)}
+        index = make_shard_index([sd], safetensors=True)
+        with open(os.path.join(self.tmpdir, SAFE_WEIGHTS_INDEX_NAME), "w") as f:
+            json.dump(index, f)
+        shard_file = next(iter(set(index["weight_map"].values())))
+        save_file(sd, os.path.join(self.tmpdir, shard_file))
+
+        target = SimpleModel()
+        with self.assertRaises(Exception):
+            load_checkpoint(self.tmpdir, target, device="cpu", strict=True)
+
+    def test_assign_true_breaks_identity_recoverable_by_retie(self):
+        """assign=True load: aliases share storage but lose ``is``-identity; manual retie restores it.
+
+        Documents the contract: callers that use ``assign=True`` against a
+        tied-embedding checkpoint must invoke ``tie_weights()`` afterward
+        before any code path that depends on Parameter identity (e.g.
+        save_checkpoint with safetensors=True).
+        """
+        from safetensors.torch import save_file
+
+        source = TiedModel()
+        with torch.no_grad():
+            source.embedding.weight.normal_()
+        self._write_deduped_safetensors(source, omit_key="lm_head.weight")
+
+        target = TiedModel()
+        load_checkpoint(self.tmpdir, target, device="cpu", strict=True, assign=True)
+
+        # Data is correct via shared storage.
+        torch.testing.assert_close(target.embedding.weight, source.embedding.weight)
+        torch.testing.assert_close(target.lm_head.weight, source.embedding.weight)
+        self.assertEqual(
+            target.lm_head.weight.data_ptr(),
+            target.embedding.weight.data_ptr(),
+            "assign=True synthesis aliases must share underlying storage",
+        )
+        # But Parameter identity is broken (the assign=True contract).
+        self.assertIsNot(target.lm_head.weight, target.embedding.weight)
+
+        # Manual re-tie (what the trainer does post-load) restores identity.
+        target.lm_head.weight = target.embedding.weight
+        self.assertIs(target.lm_head.weight, target.embedding.weight)
 
 
 if __name__ == "__main__":

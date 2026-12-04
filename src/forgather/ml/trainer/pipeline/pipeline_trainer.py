@@ -26,7 +26,6 @@ from torch import Tensor, distributed
 from torch.distributed.checkpoint.stateful import Stateful
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.pipelining import ScheduleGPipe
-from torch.distributed.pipelining.microbatch import split_args_kwargs_into_chunks
 from torch.distributed.pipelining.stage import _PipelineStageBase
 from torch.nn import Module
 from torch.utils.data import DataLoader
@@ -55,7 +54,6 @@ from ._torch_patches import (  # noqa: F401  -- import also applies the stage_ba
 from .model_splitter import ModelSplitter
 from .pipeline_utils import (
     assert_no_duplicate_fqns,
-    missing_buffers,
     pipeline_stage_indices,
 )
 
@@ -390,18 +388,25 @@ class PipelineTrainer(
         # Calculate total number of pipeline stages
         self.n_pipeline_stages = self.args.stages_per_rank * self.dist.world_size
 
-        # Create device mesh for pipeline parallel (pure MP - all ranks get same batch)
-        # This mesh is used for batch distribution via DataloaderDispatcher
-        self.mesh = init_device_mesh(
-            self.dist.device_type,
-            (self.dist.world_size,),
-            mesh_dim_names=("pipeline_parallel",),
-        )
-
-        # Create pipeline parallel process group
-        # For now, includes all ranks, but this allows future support for
-        # hybrid parallelism where PP is a subset of ranks
-        self.pp_group = self.mesh.get_group(0)
+        # Pipeline process group + mesh. Under a DiLoCo collective split
+        # (DILOCO_REPLICATE>1, DILOCO_INNER_AXIS=pipeline_parallel) the
+        # DistributedEnvironment built a (diloco, pipeline_parallel) mesh and
+        # exposes THIS replica's inner sub-mesh/sub-group — the pipeline must run
+        # on that, not a fresh flat mesh over the (now inner) world_size, which
+        # would build groups over the wrong global ranks for replicas > 0. The
+        # diloco axis (the replicas) is handled off to the side by the collective
+        # backend; the pipeline only ever talks within its replica.
+        inner_mesh = getattr(self.dist, "inner_mesh", None)
+        if inner_mesh is not None:
+            self.mesh = inner_mesh
+            self.pp_group = self.dist.inner_group
+        else:
+            self.mesh = init_device_mesh(
+                self.dist.device_type,
+                (self.dist.world_size,),
+                mesh_dim_names=("pipeline_parallel",),
+            )
+            self.pp_group = self.mesh.get_group(0)
 
     def _print_modules(self, modules):
         if self.args.debug_model_params:
@@ -426,13 +431,22 @@ class PipelineTrainer(
         ``DataloaderDispatcher`` is created with ``dp_mesh_dim=None`` to
         signal pure model-parallelism — no data-parallel dimension exists, so
         rank 0 broadcasts the full batch to every participant.
+
+        Under a DiLoCo collective split ``self.mesh`` is the **inner** (per-
+        replica) pipeline sub-mesh, so this is unchanged: each replica's stage-0
+        broadcasts to its own pipeline. The diloco axis is NOT a dataloader
+        dimension — per-replica data divergence is owned by the DiLoCo work-unit
+        dispatch at the dataset level (keyed on the per-replica ``DILOCO_WORKER_ID``,
+        ``{base}_r{diloco_rank}``), so each replica iterates a distinct shard while
+        its pipeline ranks share it. Treating the diloco axis as a data-parallel
+        scatter dimension here would double-shard and cross replica boundaries.
         """
         if self.train_dataloader:
             self.train_dataloader = DataloaderDispatcher(
                 cast(DataLoader, self.train_dataloader),
                 self.mesh,
                 torch.device(self.dist.device),
-                dp_mesh_dim=None,  # Pure MP: all ranks get same batch
+                dp_mesh_dim=None,
             )
 
         if self.eval_dataloader:
@@ -440,7 +454,7 @@ class PipelineTrainer(
                 cast(DataLoader, self.eval_dataloader),
                 self.mesh,
                 torch.device(self.dist.device),
-                dp_mesh_dim=None,  # Pure MP: all ranks get same batch
+                dp_mesh_dim=None,
             )
 
     @override
@@ -472,6 +486,10 @@ class PipelineTrainer(
         self.optimizer = None
         self.lr_scheduler = None
         self.sharing_metadata = None
+        # The pipeline trainer always constructs on the meta device, so the
+        # base _prepare post-load step runs _initialize_missing_after_load()
+        # (overridden below to init the materialized stages) after the load.
+        self._constructed_on_meta = True
 
         assert self.train_dataloader or self.eval_dataloader
 
@@ -483,12 +501,6 @@ class PipelineTrainer(
 
         # Get parameter sharing metadata
         self.sharing_metadata = create_sharing_metadata(model)
-
-        # Get a micro-batch from the train_dataloader to use for tracing.
-        dataloader = (
-            self.train_dataloader if self.train_dataloader else self.eval_dataloader
-        )
-        example_args, example_kwargs = self._get_example(dataloader)
 
         # stage_indices : A List[Tuple[int]] with the assigned stage indices for each rank
         #   e.g. stage_indices[rank] would have the stage indices for "rank"
@@ -506,7 +518,7 @@ class PipelineTrainer(
             logger.debug(f"All assigned pipeline indices {stage_indices}")
             logger.info("Splitting model...")
         all_pipeline_modules, pipeline_modules, pipeline_stages = self._split_model(
-            model, example_args, example_kwargs, stage_indices, train=True
+            model, stage_indices, train=True
         )
         # all_pipeline_modules : A list of all modules in the pipeline
         # pipeline_modules : A list of modules assigned to this rank
@@ -517,26 +529,21 @@ class PipelineTrainer(
             mod.to_empty(device=self.dist.device)
             retie_parameters(mod, self.sharing_metadata)
 
-        # Load from checkpoint?
-        if self.args.resume_from_checkpoint:
-            missing_buffer_set = missing_buffers(model)
-            if len(missing_buffer_set):
-                # Non-persistent buffers are not saved in checkpoints. Initialize
-                # them locally on each rank via reset_parameters(). This is safe
-                # because buffer computation is deterministic and local to each
-                # module (e.g., RotaryEmbedding computes inv_freq from its own
-                # rope_theta and d_head -- no cross-module dependencies).
-                if self.dist.rank == 0:
-                    logger.info(
-                        f"Initializing non-persistent buffers locally on each rank: "
-                        f"{missing_buffer_set}"
-                    )
-                for mod in pipeline_modules:
-                    self._initialize_non_persistent_buffers(mod)
-        else:
+        # Populate the materialized stages. Initialize from scratch ONLY for a
+        # fresh, non-external run: rank-0 builds the full model on CPU just
+        # long enough to initialize weights, then distributes each rank's
+        # stage parameters (if this OOMs on a very large model, initialize
+        # from a checkpoint instead). When resuming, or when weights are
+        # external (DiLoCo), the stages stay materialized-empty here — the
+        # weights are loaded later by the base _prepare via
+        # _restore_from_checkpoint (a checkpoint load and/or the
+        # on_load_model_weights hook), and initialize_missing_weights then
+        # fills only the rest (e.g. RoPE buffers) per stage. Initializing here
+        # would init before that load — the full-init the meta route avoids,
+        # and (external) the expensive rank-0 build the parameter server
+        # exists to replace.
+        if not self.args.resume_from_checkpoint and not self._model_weights_external():
             if self.dist.rank == 0:
-                # If this results in OOM (really large model), you will have to initialize the model from a checkpoint
-                # which will likely entail some amount of work.
                 logger.info(
                     "Constructing full model on CPU and distributing initialized parameters from rank0."
                 )
@@ -692,51 +699,8 @@ class PipelineTrainer(
                 fullgraph=self.args.torch_compile_full_graph,
             )
 
-    def _get_example(self, example_dataloader):
-        """Build an example microbatch for pipeline stage tracing.
-
-        Pipeline parallel requires all batches to have identical shapes. This
-        method draws one real batch from the dataloader, creates a meta-device
-        tensor with the same shape as ``"input_ids"``, splits it into
-        ``n_microbatches`` chunks, and returns the first chunk for use during
-        model splitting (tracing).
-
-        Parameters
-        ----------
-        example_dataloader : iterable
-            Dataloader from which to extract the batch shape.
-
-        Returns
-        -------
-        tuple of (tuple, dict)
-            ``(example_args, example_kwargs)`` representing a single microbatch
-            on the meta device, suitable for passing to ``model_splitter``.
-
-        Notes
-        -----
-        Currently hardcoded to use ``"input_ids"`` as the primary input tensor.
-        """
-        # Note that pipeline parallel requires all batches to have the same shape!
-        # TODO: We have hard-coded "input_ids" This should be more flexible, as this is not always the case.
-        example_batch = next(iter(example_dataloader))
-        example_args = (torch.empty_like(example_batch["input_ids"], device="meta"),)
-        example_kwargs = dict(
-            #    input_ids=torch.empty_like(
-            #        example_batch["input_ids"],
-            #        device="meta"
-            #    ),
-        )
-
-        # Split into microbatches
-        split_args, split_kwargs = split_args_kwargs_into_chunks(
-            example_args, example_kwargs, chunks=self.args.n_microbatches
-        )
-
-        # Return example micro-batches
-        return split_args[0], split_kwargs[0]
-
     def _split_model(
-        self, model, example_args, example_kwargs, stage_indices, train
+        self, model, stage_indices, train
     ) -> Tuple[List[Module], List[Module], List[_PipelineStageBase]]:
         """
         Split model into pipeline stages using the injected splitter.
@@ -756,8 +720,6 @@ class PipelineTrainer(
             attention_mask_creator,
         ) = self.model_splitter(
             model,
-            example_args,
-            example_kwargs,
             stage_indices,
             train,
             device=self.dist.device,  # type: ignore[call-arg]
@@ -872,7 +834,10 @@ class PipelineTrainer(
                         p = init_state_dict[name].to(self.dist.device)
                         if self.args.debug_model_init:
                             logger.debug(f"rank0: Sending {name} to rank{dst_rank}")
-                        distributed.send(p, dst=dst_rank)
+                        # group_dst (not dst): dst_rank is an inner/group-local
+                        # rank from the stage→rank map, so the send must run on
+                        # the pipeline group (= this replica's ranks).
+                        distributed.send(p, group_dst=dst_rank, group=self.pp_group)
                         p = None
         else:
             # Load the parameters from rank 0
@@ -885,7 +850,8 @@ class PipelineTrainer(
                 for name, p in make_state_dict(mod, missing_buf_only).items():
                     if self.args.debug_model_init:
                         logger.debug(f"rank{self.dist.rank}: Receiving {name}")
-                    distributed.recv(p, src=0)
+                    # group_src=0: rank 0 of this replica's pipeline group.
+                    distributed.recv(p, group_src=0, group=self.pp_group)
 
     @override
     def _forward_backward_step(
@@ -1014,7 +980,10 @@ class PipelineTrainer(
                             op = distributed.P2POp(
                                 distributed.isend,
                                 hidden_states.contiguous(),
-                                peer=rank_k,
+                                # group_peer (not peer): rank_k is an inner/
+                                # group-local rank, so the peer must be resolved
+                                # within pp_group (this replica), not globally.
+                                group_peer=rank_k,
                                 group=self.pp_group,
                             )
                             for w in distributed.batch_isend_irecv([op]):
@@ -1030,7 +999,7 @@ class PipelineTrainer(
                             op = distributed.P2POp(
                                 distributed.irecv,
                                 recv_buf,
-                                peer=rank_prev,
+                                group_peer=rank_prev,
                                 group=self.pp_group,
                             )
                             for w in distributed.batch_isend_irecv([op]):
@@ -1183,7 +1152,11 @@ class PipelineTrainer(
                         batch_size, dtype=torch.long, device=self.dist.device
                     )
 
-                distributed.broadcast(next_tokens, src=self.pp_last_stage_rank)
+                distributed.broadcast(
+                    next_tokens,
+                    group_src=self.pp_last_stage_rank,
+                    group=self.pp_group,
+                )
 
                 done = done | (next_tokens == eos_token_id)
                 next_tokens = next_tokens.masked_fill(done, pad_token_id)
@@ -1198,7 +1171,9 @@ class PipelineTrainer(
                     )
                 else:
                     stop = torch.zeros(1, dtype=torch.long, device=self.dist.device)
-                distributed.broadcast(stop, src=self.pp_last_stage_rank)
+                distributed.broadcast(
+                    stop, group_src=self.pp_last_stage_rank, group=self.pp_group
+                )
                 if stop.item():
                     break
         finally:
@@ -1379,6 +1354,22 @@ class PipelineTrainer(
         }
 
     @override
+    def _materialized_modules(self) -> List[torch.nn.Module]:
+        """The on-device stages holding this rank's real parameters.
+
+        ``self.model`` is the meta skeleton (kept only for shape/config
+        queries); the materialized weights live in ``self.pipeline_modules``.
+        Drives both the post-load init and the external-weights verification.
+
+        Note for the init pass: split stage modules don't expose an HF-style
+        ``_init_weights``, so ``initialize_missing_weights`` takes its
+        fallback path — reset only modules that own a non-persistent buffer
+        (e.g. RoPE ``inv_freq``, never in the checkpoint). That recompute is
+        local and deterministic per module, so every rank produces the same
+        values; loaded tensors are flagged so the fallback skips them.
+        """
+        return list(self.pipeline_modules or [])
+
     def _init_checkpoint_manager(self) -> CheckpointManager:
         """
         Initialize checkpoint manager for distributed pipeline parallel model.
@@ -1414,11 +1405,11 @@ class PipelineTrainer(
             model_preprocessor=self.processing_class,
             stateful_provider=self,
             shard_index=self.shard_index,
+            model_weights_external=self._model_weights_external(),
         )
         return checkpoint_manager
 
-    @staticmethod
-    def _all_reduce_norm(total_norm, norm_type):
+    def _all_reduce_norm(self, total_norm, norm_type):
         """All-reduce local gradient norms to compute the global norm.
 
         Each rank has computed a local norm over its pipeline stage parameters.
@@ -1443,10 +1434,10 @@ class PipelineTrainer(
             Global gradient norm after all-reduce, same value on all ranks.
         """
         if math.isinf(norm_type):
-            dist.all_reduce(total_norm, op=dist.ReduceOp.MAX)
+            dist.all_reduce(total_norm, op=dist.ReduceOp.MAX, group=self.pp_group)
         else:
             total_norm **= norm_type
-            dist.all_reduce(total_norm, op=dist.ReduceOp.SUM)
+            dist.all_reduce(total_norm, op=dist.ReduceOp.SUM, group=self.pp_group)
             total_norm **= 1.0 / norm_type
         return total_norm
 
@@ -1564,7 +1555,7 @@ class PipelineTrainer(
         Tensor
             Total token count summed across all pipeline ranks.
         """
-        dist.all_reduce(tokens, op=dist.ReduceOp.SUM)
+        dist.all_reduce(tokens, op=dist.ReduceOp.SUM, group=self.pp_group)
         return tokens
 
     @override
@@ -1586,7 +1577,9 @@ class PipelineTrainer(
         Tensor
             Loss value from the last stage, same on all ranks after broadcast.
         """
-        distributed.broadcast(loss, src=self.pp_last_stage_rank)
+        distributed.broadcast(
+            loss, group_src=self.pp_last_stage_rank, group=self.pp_group
+        )
         return loss
 
     @override
@@ -1612,7 +1605,7 @@ class PipelineTrainer(
             [int(local_peak)], dtype=torch.long, device=self.args.device
         )
         gathered = [torch.zeros_like(value) for _ in range(self.dist.world_size)]
-        dist.all_gather(gathered, value)
+        dist.all_gather(gathered, value, group=self.pp_group)
         return [int(t.item()) for t in gathered]
 
     @override

@@ -14,17 +14,12 @@ ssh -L 8765:localhost:8765 \
 # Install with Docker
 git clone https://github.com/jdinalt/forgather.git
 cd forgather
-docker/build                  # per-user dev image, bakes your host UID/GID in
-docker/run                    # interactive shell, --gpus all, ports forwarded
+./fgd build                  # per-user dev image, bakes your host UID/GID in
+./fgd server                 # starts the web UI server; prints a clickable logged-in URL
+                             #   e.g. http://127.0.0.1:8765/?token=4c4febdc07830cdd...
 
-# Inside the container:
-
-# Start the webui...
-forgather server
-
-# control-click on `http://localhost:8765/?token=4c4febdc07830cdd...` to connect with your browser
-
-# ...or use the CLI
+# ...or use the CLI, in a shell inside the container
+./fgd shell
 forgather --help
 cd examples/tutorials/tiny_llama
 forgather -t v2.yaml train
@@ -138,36 +133,12 @@ still downloading.
 The pip-installable version of `cut-cross-entropy` (25.1.1) is missing features
 needed for numerical stability during bf16/fp16 training (`accum_e_fp32`,
 `accum_c_fp32`). Forgather will fall back gracefully, but training may exhibit
-lm_head spectral norm explosion over long runs. Install the latest version from
-source:
+lm_head spectral norm explosion over long runs. Install from source, at the
+same commit (25.9.3) the Docker images use:
 
 ```bash
-pip install "cut-cross-entropy @ git+https://github.com/apple/ml-cross-entropy.git"
+pip install "cut-cross-entropy @ git+https://github.com/apple/ml-cross-entropy.git@b7a02791b234e187b524fb1dba6a812d521b203a"
 ```
-
-**Heads-up: TensorBoard + setuptools 82 incompatibility.** TensorBoard
-≤ 2.20.0 (the latest release as of writing) imports `pkg_resources`
-at module load, but setuptools 82 (Feb 2026) removed `pkg_resources`
-entirely. If your environment ends up with setuptools ≥ 82 you'll
-hit `ModuleNotFoundError: No module named 'pkg_resources'` the first
-time you run `tensorboard` or `forgather tb`. The fix is on
-TensorBoard master ([PR #7057](https://github.com/tensorflow/tensorboard/pull/7057),
-March 2026) but not in any release yet. Two workarounds:
-
-```bash
-# Option 1 — pin setuptools below 82 (most common):
-pip install "setuptools<82"
-
-# Option 2 — backport the upstream fix in-place against your installed
-# tensorboard. The Docker image takes this path; the patch script is
-# idempotent, fails loudly if the pre-patch text has moved, and is
-# safe to remove once tensorboard ships a fixed release. From the
-# Forgather repo:
-python docker/patches/fix_tensorboard_pkg_resources.py
-```
-
-Drop either workaround once Forgather pins a TensorBoard release
-that contains the upstream fix.
 
 Verify the installation:
 
@@ -188,207 +159,54 @@ current directory. You should see output listing the bundled example projects.
 > reference page is where to go to customize things or understand
 > how it works.
 
-The repo ships a `Dockerfile` (and matching helpers in `docker/`)
-that builds an Ubuntu 24.04 image with the full Forgather environment
-pre-provisioned: Python 3.12, PyTorch (CUDA wheels), all
-dependencies, `cut-cross-entropy` from source, and a developer
-toolchain (vim, tmux, ripgrep, jq, htop, ssh, sudo, ...). It's
-useful in two ways:
+The repo ships a `Dockerfile` (and `docker/` helper scripts) that
+builds an Ubuntu 24.04 image with the full Forgather environment
+pre-provisioned (Python 3.12, PyTorch with CUDA wheels, all deps,
+`cut-cross-entropy` from source, a developer toolchain). There's
+also a distributable **runtime image** (`Dockerfile.runtime`) for
+multi-node clusters. The [Docker images](docker.md) reference is the
+full guide — every flag and env var, the runtime image, multi-node
+setup, persistent overrides, container lifecycle, networking, and
+troubleshooting.
 
-- **As a development environment** — one command and you have a
-  working Forgather install without touching your host Python.
-- **As a clean sandbox for release testing** — build the image with
-  `--no-cache` and you get a reproducible from-scratch verification
-  that the source tree builds and runs end-to-end.
-
-There's also a separate **runtime image** (`Dockerfile.runtime`)
-intended for distribution to a multi-node cluster — generic, no
-host-clone dependency, builds the SPA inside the image. The
-[Docker images](docker.md) reference covers both.
-
-### Prerequisites
+### Docker prerequisites
 
 - Docker Engine 24+ (or Docker Desktop on macOS/Windows).
 - For GPU training: an NVIDIA GPU with current drivers on the host
   and the
   [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html)
-  installed (`nvidia-ctk runtime configure --runtime=docker` and a
+  installed (`nvidia-ctk runtime configure --runtime=docker` then
   `systemctl restart docker`). PyTorch wheels bundle their own CUDA
   runtime, so you don't need a CUDA SDK on the host — just the
   driver and the container toolkit.
 
-### Build the image
+### Quick start
 
 ```bash
 git clone https://github.com/jdinalt/forgather.git
 cd forgather
-docker/build
-```
+./fgd build               # per-user CUDA dev image (~3 GB); bakes in your host UID/GID
+./fgd build --cpu         # CPU-only build (~1.5 GB) for GPU-less hosts — pair with --gpus none
+./fgd server              # start the container + web UI server; prints its URL
+./fgd shell               # interactive shell: --gpus all, $HOME bind-mounted, host networking
+# Hosts with no NVIDIA driver: pass --gpus none to the command that
+# creates the container (`./fgd server --gpus none`), or
+# `./fgd recreate --gpus none`.
 
-`docker/build` builds a **per-user** dev image: it reads your
-`id -u` / `id -g` / `id -un` and passes them as build args, baking
-your host identity into the in-container user. Files created inside
-the container on bind-mounted host paths land with correct ownership
-without any runtime remap — the in-container user simply IS you.
-
-The default image tag is `forgather-dev:<your-host-username>` so
-multiple operators on a shared host get separate images. (For the
-build-once-deploy-everywhere, user-agnostic story, see the
-[runtime image](docker.md#runtime-image-specifics).)
-
-The first build pulls ~3 GB of dependencies and takes a few minutes;
-rebuilds reuse the layer cache. After the docker build, `build.sh`
-runs `./build-webui.sh` in a transient container against the host
-clone so the Forgather server's SPA dist/ is ready before
-`docker/run` is invoked. Skip the post-step with
-`SKIP_WEBUI_BUILD=1 docker/build` (e.g. you'll iterate on the
-SPA via `npm run dev`).
-
-### Run it
-
-```bash
-docker/run
-```
-
-This drops you into an interactive bash shell with:
-
-- The Forgather venv (at `/opt/forgather/venv`) on `PATH`.
-- `--gpus all` (override with `GPUS=none` for CPU only or
-  `GPUS='"device=0,1"'` for a subset).
-- Your host home directory bind-mounted at the same path inside the
-  container, so absolute paths in shell history, configs, and
-  notebooks keep resolving correctly.
-- The host's network stack (`--network host`) so services bound to
-  `127.0.0.1` inside the container are reachable on the host's
-  loopback as-is.
-
-The container's entrypoint detects the bind-mounted Forgather
-checkout and re-links the editable install to it on entry, so your
-host-side edits are picked up live without a rebuild.
-
-```bash
-# Inside the container:
+# Inside the container (./fgd shell):
 forgather ls -r
 cd examples/tutorials/tiny_llama
 forgather -t v2.yaml train
 ```
 
-### Container lifecycle
-
-The container is long-lived: the first `docker/run` invocation
-creates a detached container named `forgather-dev-${USER}` with
-`sleep infinity` as PID 1; subsequent invocations re-attach via
-`docker exec`. Logging out of an interactive shell does **not**
-stop the container, so a `forgather server` (or any training job)
-you started in one session keeps running, and you can re-attach
-from a new terminal to inspect or control it.
-
-```bash
-docker/run                   # attach (creating the container if needed)
-docker/run forgather ls -r   # one-shot command in the same container
-docker/run --status          # is the container running, stopped, or absent?
-docker/run --stop            # stop (but keep) — preserves filesystem state
-docker/run --rm              # stop and remove (next run.sh recreates fresh)
-docker/run --recreate        # rebuild from scratch (e.g. after image rebuild)
-```
-
-`IMAGE`, `GPUS`, `NETWORK`, port and mount overrides only apply
-when the container is **created**. After `docker/build`
-rebuilds the image, run `docker/run --recreate` to roll the
-running container forward to the new image.
-
-If you'd rather drive `docker` directly:
-
-```bash
-NAME=forgather-dev-$USER
-docker ps -a --filter name=${NAME}        # see the container, running or not
-docker logs ${NAME}                       # entrypoint output (install re-link warnings)
-docker stop ${NAME}                       # stop
-docker start ${NAME}                      # start an existing stopped container
-docker rm -f ${NAME}                      # stop and remove
-```
-
-After pulling repo changes, most updates are picked up live —
-the source tree is bind-mounted from your host clone. If
-`pyproject.toml` changed (new deps, version bumps), refresh the
-venv from inside the running container — no rebuild needed:
-
-```bash
-# Inside the container:
-uv pip install -e "$FORGATHER_REPO"
-cd "$FORGATHER_REPO" && ./build-webui.sh    # only if the SPA changed
-```
-
-Force-rebuilding the image is only needed when the `Dockerfile`
-itself changed (new system packages, Python minor-version bump):
-
-```bash
-docker/build -- --no-cache
-docker/run --recreate
-```
-
-See [docker.md → Upgrading Forgather inside the container](docker.md#upgrading-forgather-inside-the-container)
-for the full reference.
-
-### Networking
-
-`docker/run` defaults to `--network host`, so the container
-shares the host's network stack. Every service inside the
-container is reachable on its bound port without `-p` mappings,
-and tools that default to `127.0.0.1` (Forgather server, MkDocs,
-TensorBoard, inference) Just Work — open
-<http://localhost:8765/> from the host browser as if Forgather
-were running on bare metal.
-
-If you'd rather use bridge networking with explicit port-forwards
-(slightly more isolated, but every service then has to bind
-`0.0.0.0` inside the container to be reachable through the
-forward), set `NETWORK=bridge`:
-
-```bash
-NETWORK=bridge docker/run
-# Inside the container:
-forgather server -H 0.0.0.0
-mkdocs serve --host 0.0.0.0
-tensorboard --bind_all
-```
-
-The bridge mode forwards the host side to `127.0.0.1` only by
-default (same exposure as the host-networking case). For LAN
-access from another machine, set `HOST_BIND=0.0.0.0` alongside
-`NETWORK=bridge`.
-
-> **Binding outside loopback?** The server refuses to bind a
-> non-loopback host (`0.0.0.0`, LAN IP, public IP) without TLS
-> unless you pass `--insecure`. Provision HTTPS with
-> `forgather tls init` first — see
-> [TLS](../operations/tls.md) for the single-host setup and the
-> Docker runtime image's `TLS_INIT=1` convenience flag.
-
-### Common overrides
-
-```bash
-# CPU-only:
-GPUS=none docker/run
-
-# Specific GPUs:
-GPUS='"device=0,1"' docker/run
-
-# Mount additional host paths (e.g. scratch / dataset volumes):
-EXTRA_MOUNTS="-v /scratch:/scratch" docker/run
-
-# Forward extra ports (Vite dev server, etc.):
-EXTRA_PORTS="-p 5173:5173" docker/run
-
-# Build / run a tagged variant:
-docker/build forgather-dev:experiment
-IMAGE=forgather-dev:experiment docker/run
-```
-
-For more detail — full CLI / env-var reference, the runtime
-(distributable) image, multi-node setup, and the release-testing
-workflow against a freshly cloned tree — see the [Docker images](docker.md)
-reference.
+`./fgd build` runs `./build-webui.sh` automatically so the server's
+SPA is ready; the container is long-lived (open more shells with
+`./fgd shell`, roll forward after a rebuild with `./fgd recreate`). `--cpu`
+builds with the CPU-only PyTorch wheel from `download.pytorch.org/whl/cpu`
+(CLI/config sanity-checks only — CPU training is orders of magnitude
+slower). For container options (`--gpus`, `--network`, `--mount`, ...), the
+container lifecycle, networking, and the runtime image, see the
+[Docker images](docker.md) reference.
 
 ## Next: your first training run
 

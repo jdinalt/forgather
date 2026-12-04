@@ -1,6 +1,8 @@
 #!/bin/bash
 # Launch / attach to the Forgather development container.
 #
+# Backend for ./fgd (the supported interface — `./fgd help`).
+#
 # The container is long-lived: first invocation creates it detached
 # (PID 1 is `sleep infinity`), subsequent invocations re-attach via
 # `docker exec`. Logging out of an interactive shell does NOT stop
@@ -70,6 +72,12 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # common subcommand dispatch). See docker/_lib.sh for the contract.
 # shellcheck source=_lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/_lib.sh"
+# Direct invocation is deprecated in favour of the ./fgd front-end,
+# which calls this script with FGD_INTERNAL=1.
+if [[ -z "${FGD_INTERNAL:-}" ]]; then
+    echo "[${0##*/}] note: invoking ${BASH_SOURCE[0]#"${REPO_ROOT}/"} directly is deprecated; use ./fgd (see ./fgd help)" >&2
+fi
+
 lib_load_config
 
 IMAGE="${IMAGE:-forgather-dev:${USER:-$(id -un)}}"
@@ -125,8 +133,8 @@ check_uncovered_symlinks() {
             echo "[run]   ${REPO_ROOT}"
             echo "[run]   -> ${repo_real}"
             echo "[run] without a bind-mount covering the target, the container's"
-            echo "[run] workdir will fail to resolve. add the target root to EXTRA_MOUNTS:"
-            echo "[run]   EXTRA_MOUNTS=\"-v ${repo_top}:${repo_top}\" docker/run --recreate"
+            echo "[run] workdir will fail to resolve. mount the target root:"
+            echo "[run]   ./fgd recreate --mount ${repo_top}"
         } >&2
         exit 2
     fi
@@ -159,7 +167,7 @@ check_uncovered_symlinks() {
 
     local mounts
     mounts="$(printf '%s\n' "${entries}" \
-        | awk -F'\t' '!seen[$1]++ { printf " -v %s:%s", $1, $1 } END { print "" }' \
+        | awk -F'\t' '!seen[$1]++ { printf " --mount %s", $1 } END { print "" }' \
         | sed 's/^ //')"
 
     {
@@ -167,8 +175,8 @@ check_uncovered_symlinks() {
         printf '%s\n' "${entries}" \
             | awk -F'\t' '!shown[$1]++ { printf "[run]   %s   (e.g. %s)\n", $1, $2 }'
         echo "[run] those links will dangle inside the container."
-        echo "[run] add the target roots to EXTRA_MOUNTS so paths keep resolving:"
-        echo "[run]   EXTRA_MOUNTS=\"${mounts}\" docker/run --recreate"
+        echo "[run] mount the target roots so paths keep resolving:"
+        echo "[run]   ./fgd recreate ${mounts}"
     } >&2
 }
 
@@ -186,7 +194,7 @@ do_create_container() {
         host)
             NET_ARGS=(--network host)
             if [[ -n "${EXTRA_PORTS}" ]]; then
-                echo "warning: EXTRA_PORTS is ignored under NETWORK=host" >&2
+                echo "warning: extra ports (--port) are ignored under host networking" >&2
             fi
             ;;
         bridge)
@@ -224,6 +232,22 @@ do_create_container() {
     # of a tracked process — solving the problem at the layer that
     # can actually see those orphans (the Forgather server itself
     # cannot, because the orphans are no longer its children).
+    #
+    # On failure we always ``docker rm -f`` the (possibly partially-
+    # created) container. ``docker run -d`` can fail AFTER docker has
+    # registered the container in its catalogue — e.g. when
+    # ``--gpus all`` hits "failed to discover GPU vendor from CDI" on
+    # a host with no NVIDIA driver. Without the cleanup, a follow-up
+    # ``GPUS=none docker/run`` would see the half-created container,
+    # try ``docker start`` against it, and re-apply the bad GPU
+    # config (start-time can't change create-time options) — the
+    # GPUS env var would be silently ignored and the operator would
+    # have to know to run ``docker/run --rm`` first.
+    #
+    # ``set +e`` around the docker run so we capture its real exit
+    # code without the script-wide ``set -euo pipefail`` aborting
+    # before our cleanup block runs.
+    set +e
     docker run -d \
         --init \
         --name "${NAME}" \
@@ -241,6 +265,17 @@ do_create_container() {
         ${EXTRA_MOUNTS} \
         "${IMAGE}" \
         sleep infinity > /dev/null
+    local rc=$?
+    set -e
+    if [[ "${rc}" -ne 0 ]]; then
+        echo "[run] docker run failed (exit ${rc}); removing partially-created container" >&2
+        docker rm -f "${NAME}" > /dev/null 2>&1 || true
+        if [[ "${GPUS}" != "none" ]]; then
+            echo "[run] hint: if this host has no NVIDIA driver, retry with:" >&2
+            echo "[run]   ./fgd up --gpus none" >&2
+        fi
+        exit "${rc}"
+    fi
 }
 
 attach_shell() {
@@ -250,9 +285,21 @@ attach_shell() {
     # No ``-u`` flag: the Dockerfile's final USER directive sets the
     # default exec identity to the baked-in host operator, so docker
     # exec lands at the right user automatically.
-    exec docker exec -it \
+    #
+    # A TTY is allocated only when attached to one, so one-shot
+    # commands also work from scripts and pipes.
+    local tty_args=(-i)
+    if [[ -t 0 && -t 1 ]]; then
+        tty_args=(-it -e "TERM=${TERM:-xterm-256color}")
+    fi
+    # Host-side overrides of forgather's config / TLS locations, so the
+    # container reads the same files.
+    local v
+    for v in XDG_CONFIG_HOME FORGATHER_TLS_DIR; do
+        if [[ -n "${!v:-}" ]]; then tty_args+=(-e "${v}=${!v}"); fi
+    done
+    exec docker exec "${tty_args[@]}" \
         -w "${REPO_ROOT}" \
-        -e "TERM=${TERM:-xterm-256color}" \
         "${NAME}" \
         "$@"
 }
@@ -266,6 +313,11 @@ if lib_handle_common_subcommand "${1:-}"; then
 fi
 
 case "${1:-}" in
+    --up)
+        # Create or start the container without attaching (./fgd up).
+        lib_ensure_running
+        exit 0
+        ;;
     --recreate)
         # Validate before destructive removal so a bad config doesn't
         # leave the user with no container at all.
@@ -276,10 +328,12 @@ case "${1:-}" in
         fi
         do_create_container
         shift
+        # ./fgd recreate: leave the new container running, no shell.
+        if [[ "${1:-}" == --no-attach ]]; then exit 0; fi
         attach_shell bash -l "$@"
         ;;
     -h|--help)
-        sed -n '2,52p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+        sed -n '2,54p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
         exit 0
         ;;
     "")

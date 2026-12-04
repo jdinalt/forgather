@@ -22,8 +22,17 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from forgather.tls import httpx_peer_kwargs
+from forgather.utils import generate_name
 
-from .. import cluster, cluster_dataset_inventory, cluster_jobs, dataset_source
+from .. import (
+    cluster,
+    cluster_dataset_inventory,
+    cluster_diloco_inventory,
+    cluster_inference_inventory,
+    cluster_jobs,
+    dataset_source,
+    scheduler,
+)
 from ..dataset_source import DatasetSourceError
 from .gpus import (
     GpuInfoModel,
@@ -837,6 +846,57 @@ async def dataset_inventory() -> ClusterDatasetInventoryResponse:
     return ClusterDatasetInventoryResponse(is_master=False)
 
 
+class DatasetRoutingResponse(BaseModel):
+    """Whether cluster ``auto`` dataset routing has anything to route to.
+
+    ``has_servers``: ``True`` if any dataset_server is configured in the
+    cluster (healthy or not), ``False`` if confirmed none, ``None`` if
+    unknown (cluster inactive, no master reachable, or the master
+    hasn't finished its first collect pass). ``detail`` is a
+    human-readable hint when ``has_servers`` is ``False``.
+    """
+
+    has_servers: Optional[bool] = None
+    detail: str = ""
+
+
+@router.get("/dataset_routing", response_model=DatasetRoutingResponse)
+async def dataset_routing() -> DatasetRoutingResponse:
+    """Should a submit default to ``auto`` or ``local``?
+
+    The webui submit dialogs and ``forgather submit`` call this to pick
+    their default dataset source: ``auto`` only when ``has_servers`` is
+    not ``False``. Submitting ``auto`` explicitly while it is ``False``
+    is rejected at enqueue (see ``dataset_source._check_auto_routable``).
+    """
+    if not cluster.is_active():
+        return DatasetRoutingResponse(has_servers=None)
+    has = await asyncio.to_thread(
+        cluster_dataset_inventory.cluster_has_dataset_servers
+    )
+    if has is None and not _self_is_master():
+        # Only the master holds the cluster-wide view; this node has
+        # no servers of its own. Ask the master.
+        master = _master_member()
+        if master is not None:
+            url = _peer_url(master, "/api/cluster/dataset_routing")
+            try:
+                async with _peer_client(timeout=5.0) as client:
+                    r = await client.get(url)
+                if r.status_code == 200:
+                    return DatasetRoutingResponse(**r.json())
+            except (httpx.HTTPError, OSError, ValueError) as e:
+                log.warning("dataset_routing proxy: %s -> %s", master.hostname, e)
+    return DatasetRoutingResponse(
+        has_servers=has,
+        detail=(
+            cluster_dataset_inventory.NO_DATASET_SERVERS_HINT
+            if has is False
+            else ""
+        ),
+    )
+
+
 @router.post("/dataset_servers/refresh", status_code=204)
 async def refresh_dataset_servers() -> Response:
     """Wake the master's collect loop on demand.
@@ -889,6 +949,395 @@ async def dataset_servers() -> List[ClusterDatasetServerModel]:
     return [ClusterDatasetServerModel(**item) for item in raw]
 
 
+# ---------------------------------------------------------------------------
+# Inference-server inventory (master-side aggregation, browser-facing list)
+# ---------------------------------------------------------------------------
+
+
+class LocalInferenceServerModel(BaseModel):
+    """Inference server entry returned from ``/inference_servers_local``
+    to a known cluster peer. Includes the bearer token — only the
+    mTLS-authenticated peer surface ships this."""
+
+    server_id: str
+    base_url: str
+    auth_token: str
+    label: str
+    peer_node_id: Optional[str] = None
+    source_id: Optional[str] = None
+    loopback: bool = False
+    models: List[str] = []
+
+
+class LocalInferenceServersResponse(BaseModel):
+    self_node_id: Optional[str] = None
+    servers: List[LocalInferenceServerModel] = []
+
+
+class ClusterInferenceServerModel(BaseModel):
+    """Master-aggregated inference-server entry.
+
+    Mirrors :class:`ClusterDatasetServerModel` minus the dataset-
+    specific dataset-refresh fields (inference servers have no
+    equivalent of ``/v1/datasets``). Inference servers are accessed by
+    the browser through the same-origin proxy at ``/api/inference/*``,
+    which needs the bearer token to forward upstream — so we include
+    ``auth_token`` here. This matches the per-job token exposure
+    already in ``/api/jobs`` (``JobModel.auth_token``) for locally-
+    spawned servers; the cluster endpoint just extends the same
+    surface to remote-peer servers.
+
+    Future hardening (server-side token attach via a non-master pull
+    loop) is tracked but out of scope for the initial parity work —
+    the existing local-jobs path also ships tokens to the browser, so
+    making the cluster path do the same is consistent, not a
+    regression.
+    """
+
+    server_id: str
+    base_url: str
+    auth_token: str = ""
+    label: str
+    peer_node_id: Optional[str] = None
+    source_id: Optional[str] = None
+    loopback: bool = False
+    models: List[str] = []
+    healthy: bool
+    last_health_check: float
+    last_health_error: str
+    total_health_polls: int = 0
+    health_failures: int = 0
+    consecutive_health_failures: int = 0
+
+
+@router.get(
+    "/inference_servers_local",
+    response_model=LocalInferenceServersResponse,
+)
+def inference_servers_local(response: Response):
+    """Per-peer inference-server inventory.
+
+    The master fans GETs to this endpoint every aggregation tick to
+    build the cluster-wide picker contents. Carved out of the
+    bearer-token gate for mTLS-authenticated cluster peers — see
+    ``auth._PEER_ALLOWED_PATHS``.
+
+    Tokens are in the body. The trust boundary is the same one that
+    already lets peers exchange dataset-server tokens; an attacker
+    able to forge a cluster CA cert already has full cluster control.
+    """
+    ident = cluster.self_identity()
+    if ident is not None:
+        response.headers["X-Forgather-Node-Id"] = ident.node_id
+    servers = cluster_inference_inventory.local_servers()
+    return LocalInferenceServersResponse(
+        self_node_id=ident.node_id if ident is not None else None,
+        servers=[
+            LocalInferenceServerModel(
+                server_id=s.server_id,
+                base_url=s.base_url,
+                auth_token=s.auth_token,
+                label=s.label,
+                peer_node_id=s.peer_node_id,
+                source_id=s.source_id,
+                loopback=s.loopback,
+                models=list(s.models),
+            )
+            for s in servers
+        ],
+    )
+
+
+def _to_inference_server_model(
+    e: "cluster_inference_inventory.MasterServerEntry",
+) -> ClusterInferenceServerModel:
+    return ClusterInferenceServerModel(
+        server_id=e.server_id,
+        base_url=e.base_url,
+        auth_token=e.auth_token,
+        label=e.label,
+        peer_node_id=e.peer_node_id,
+        source_id=e.source_id,
+        loopback=e.loopback,
+        models=list(e.models),
+        healthy=e.healthy,
+        last_health_check=e.last_health_check,
+        last_health_error=e.last_health_error,
+        total_health_polls=e.total_health_polls,
+        health_failures=e.health_failures,
+        consecutive_health_failures=e.consecutive_health_failures,
+    )
+
+
+async def _proxy_inference_servers_to_master() -> Optional[List[Dict[str, Any]]]:
+    """Non-master nodes proxy ``/inference_servers`` to the master so
+    every webui sees the same picker contents."""
+    master = _master_member()
+    if master is None:
+        return None
+    url = _peer_url(master, "/api/cluster/inference_servers")
+    try:
+        async with _peer_client(timeout=5.0) as client:
+            r = await client.get(url)
+    except (httpx.HTTPError, OSError) as e:
+        log.warning("inference_servers proxy: %s -> %s", master.hostname, e)
+        return None
+    if r.status_code != 200:
+        log.warning(
+            "inference_servers proxy non-200: %s status=%d",
+            master.hostname,
+            r.status_code,
+        )
+        return None
+    try:
+        body = r.json()
+    except ValueError:
+        return None
+    return body if isinstance(body, list) else None
+
+
+@router.get(
+    "/inference_servers", response_model=List[ClusterInferenceServerModel]
+)
+async def inference_servers() -> List[ClusterInferenceServerModel]:
+    """Master-aggregated inference-server list.
+
+    Browser-facing: the InferenceModelPanel queries this to populate
+    its "Running inference servers" picker so jobs running on any
+    cluster peer show up alongside local jobs.
+
+    **Token exposure.** Each entry includes ``auth_token`` — the
+    picker carries it in the ``X-Inference-Auth-Token`` header so the
+    proxy can dial off-host upstreams from any cluster node. This is
+    the same surface the existing ``/api/jobs`` endpoint exposes per
+    job for locally-spawned servers (``JobModel.auth_token``); the
+    cluster endpoint just extends it to remote-peer servers. See
+    :class:`ClusterInferenceServerModel`'s docstring for the full
+    rationale and the cleaner follow-up design.
+    """
+    if _self_is_master():
+        return [
+            _to_inference_server_model(s)
+            for s in cluster_inference_inventory.master_inventory.servers_snapshot()
+        ]
+    proxied = await _proxy_inference_servers_to_master()
+    if proxied is None:
+        return []
+    return [ClusterInferenceServerModel(**item) for item in proxied]
+
+
+@router.post("/inference_servers/refresh", status_code=204)
+async def refresh_inference_servers() -> Response:
+    """Wake the inference-server collect loop on demand.
+
+    Called by the scheduler when an inference job starts or stops so
+    the cluster picker converges within ~1 s instead of waiting for
+    the next steady-state collect tick. Best-effort: 204 regardless
+    of whether the master is reachable.
+    """
+    cluster_inference_inventory.wake_loops()
+    if not _self_is_master():
+        master = _master_member()
+        if master is not None:
+            url = _peer_url(master, "/api/cluster/inference_servers/refresh")
+            try:
+                async with _peer_client(timeout=2.0) as client:
+                    await client.post(url)
+            except (httpx.HTTPError, OSError):
+                pass
+    return Response(status_code=204)
+
+
+# ---------------------------------------------------------------------------
+# DiLoCo-server inventory (master-side aggregation, browser-facing list)
+# ---------------------------------------------------------------------------
+
+
+class LocalDiLoCoServerModel(BaseModel):
+    """DiLoCo server entry returned from ``/diloco_servers_local`` to a
+    known cluster peer. Includes the bearer token — only the mTLS-
+    authenticated peer surface ships this."""
+
+    server_id: str
+    base_url: str
+    auth_token: str
+    label: str
+    source: str  # "local" or "user"
+    peer_node_id: Optional[str] = None
+    verify_tls: bool = True
+    source_id: Optional[str] = None
+    loopback: bool = False
+
+
+class LocalDiLoCoServersResponse(BaseModel):
+    self_node_id: Optional[str] = None
+    servers: List[LocalDiLoCoServerModel] = []
+
+
+class ClusterDiLoCoServerModel(BaseModel):
+    """Master-aggregated DiLoCo-server entry.
+
+    Same shape as :class:`ClusterInferenceServerModel` minus the
+    ``models`` list. Includes ``auth_token`` so the webui proxy at
+    ``/api/diloco/*`` can forward bearer-protected requests to remote-
+    peer DiLoCo servers without the operator pasting tokens. The same
+    token-exposure tradeoff applies as for inference: the per-job token
+    already ships in ``/api/jobs`` for locally-spawned servers; the
+    cluster path extends that surface to peers behind the same trust
+    boundary.
+    """
+
+    server_id: str
+    base_url: str
+    auth_token: str = ""
+    label: str
+    source: str
+    peer_node_id: Optional[str] = None
+    verify_tls: bool = True
+    source_id: Optional[str] = None
+    loopback: bool = False
+    healthy: bool
+    last_health_check: float
+    last_health_error: str
+    total_health_polls: int = 0
+    health_failures: int = 0
+    consecutive_health_failures: int = 0
+
+
+@router.get(
+    "/diloco_servers_local",
+    response_model=LocalDiLoCoServersResponse,
+)
+def diloco_servers_local(response: Response):
+    """Per-peer DiLoCo-server inventory.
+
+    The master fans GETs to this endpoint every aggregation tick to
+    build the cluster-wide picker contents. Carved out of the bearer-
+    token gate for mTLS-authenticated cluster peers — see
+    ``auth._PEER_ALLOWED_PATHS``.
+
+    Tokens are in the body. Same trust boundary as the dataset and
+    inference equivalents: an attacker able to forge a cluster CA
+    cert already has full cluster control.
+    """
+    ident = cluster.self_identity()
+    if ident is not None:
+        response.headers["X-Forgather-Node-Id"] = ident.node_id
+    servers = cluster_diloco_inventory.local_servers()
+    return LocalDiLoCoServersResponse(
+        self_node_id=ident.node_id if ident is not None else None,
+        servers=[
+            LocalDiLoCoServerModel(
+                server_id=s.server_id,
+                base_url=s.base_url,
+                auth_token=s.auth_token,
+                label=s.label,
+                source=s.source,
+                peer_node_id=s.peer_node_id,
+                verify_tls=s.verify_tls,
+                source_id=s.source_id,
+                loopback=s.loopback,
+            )
+            for s in servers
+        ],
+    )
+
+
+def _to_diloco_server_model(
+    e: "cluster_diloco_inventory.MasterServerEntry",
+) -> ClusterDiLoCoServerModel:
+    return ClusterDiLoCoServerModel(
+        server_id=e.server_id,
+        base_url=e.base_url,
+        auth_token=e.auth_token,
+        label=e.label,
+        source=e.source,
+        peer_node_id=e.peer_node_id,
+        verify_tls=e.verify_tls,
+        source_id=e.source_id,
+        loopback=e.loopback,
+        healthy=e.healthy,
+        last_health_check=e.last_health_check,
+        last_health_error=e.last_health_error,
+        total_health_polls=e.total_health_polls,
+        health_failures=e.health_failures,
+        consecutive_health_failures=e.consecutive_health_failures,
+    )
+
+
+async def _proxy_diloco_servers_to_master() -> Optional[List[Dict[str, Any]]]:
+    """Non-master nodes proxy ``/diloco_servers`` to the master so every
+    webui sees the same cluster-wide list."""
+    master = _master_member()
+    if master is None:
+        return None
+    url = _peer_url(master, "/api/cluster/diloco_servers")
+    try:
+        async with _peer_client(timeout=5.0) as client:
+            r = await client.get(url)
+    except (httpx.HTTPError, OSError) as e:
+        log.warning("diloco_servers proxy: %s -> %s", master.hostname, e)
+        return None
+    if r.status_code != 200:
+        log.warning(
+            "diloco_servers proxy non-200: %s status=%d",
+            master.hostname,
+            r.status_code,
+        )
+        return None
+    try:
+        body = r.json()
+    except ValueError:
+        return None
+    return body if isinstance(body, list) else None
+
+
+@router.get(
+    "/diloco_servers", response_model=List[ClusterDiLoCoServerModel]
+)
+async def diloco_servers() -> List[ClusterDiLoCoServerModel]:
+    """Master-aggregated DiLoCo-server list.
+
+    Browser-facing: the DiLoCo view queries this so servers spawned on
+    any cluster peer show up alongside locally-spawned ones. Non-master
+    nodes proxy to master so every webui sees the same set.
+
+    Token exposure mirrors the inference equivalent — see
+    :class:`ClusterDiLoCoServerModel`.
+    """
+    if _self_is_master():
+        return [
+            _to_diloco_server_model(s)
+            for s in cluster_diloco_inventory.master_inventory.servers_snapshot()
+        ]
+    proxied = await _proxy_diloco_servers_to_master()
+    if proxied is None:
+        return []
+    return [ClusterDiLoCoServerModel(**item) for item in proxied]
+
+
+@router.post("/diloco_servers/refresh", status_code=204)
+async def refresh_diloco_servers() -> Response:
+    """Wake the DiLoCo-server collect loop on demand.
+
+    Called by the scheduler when a diloco_server job starts or stops,
+    by the registry add/delete handlers, and by the webui for an
+    operator-driven refresh. Best-effort: 204 regardless of whether
+    the master is reachable.
+    """
+    cluster_diloco_inventory.wake_loops()
+    if not _self_is_master():
+        master = _master_member()
+        if master is not None:
+            url = _peer_url(master, "/api/cluster/diloco_servers/refresh")
+            try:
+                async with _peer_client(timeout=2.0) as client:
+                    await client.post(url)
+            except (httpx.HTTPError, OSError):
+                pass
+    return Response(status_code=204)
+
+
 @router.get(
     "/dataset_router/resolve", response_model=DatasetRouterResolveResponse
 )
@@ -927,12 +1376,24 @@ async def dataset_router_resolve(
         if not inv.is_warmed_up():
             response.status_code = 503
             response.headers["Retry-After"] = "5"
+            # Still 503 (retry), not 410, even when no server is
+            # configured at all: a job already running must ride out
+            # an empty window rather than die. The detail tells the
+            # operator which case they're in — the resilient client
+            # logs it on every retry.
+            has = await asyncio.to_thread(
+                cluster_dataset_inventory.cluster_has_dataset_servers
+            )
+            if has is False:
+                detail = cluster_dataset_inventory.NO_DATASET_SERVERS_HINT
+            else:
+                detail = (
+                    "Dataset-server inventory is still warming up "
+                    "(no healthy dataset server seen yet); retry shortly."
+                )
             raise HTTPException(
                 status_code=503,
-                detail=(
-                    "Dataset-server inventory is still warming up; "
-                    "retry shortly."
-                ),
+                detail=detail,
                 headers={"Retry-After": "5"},
             )
         chosen = inv.resolve(dataset_id)
@@ -2098,6 +2559,15 @@ class TrainingLocalRequest(BaseModel):
     # item's job_params so the master can correlate per-peer queue ids
     # back to the bundle when listing or cancelling.
     cluster_job_id: Optional[str] = None
+    # DiLoCo composition: optional ``job_params.diloco`` block fanned
+    # out by the master so every per-rank training job joins the same
+    # DiLoCo group (shared base ``worker_id``). The master resolves
+    # ``server_addr`` + ``worker_id`` once and ships an identical dict
+    # to every peer; the peer's scheduler translates this into
+    # ``DILOCO_*`` env via ``_diloco_env_from_job_params``. The bearer
+    # token is forwarded separately via ``extra_env`` (the master is
+    # the only node guaranteed to see the diloco_server JobRecord).
+    diloco: Optional[Dict[str, Any]] = None
 
 
 class TrainingLocalResponse(BaseModel):
@@ -2116,6 +2586,13 @@ def training_local(req: TrainingLocalRequest, response: Response):
     """
     from .. import queue_store
 
+    job_params: Dict[str, Any] = {
+        "rdzv_args": dict(req.rdzv_args),
+        "extra_env": dict(req.extra_env),
+        "cluster_job_id": req.cluster_job_id,
+    }
+    if req.diloco:
+        job_params["diloco"] = dict(req.diloco)
     item = queue_store.QueueItem.new(
         project_dir=req.project_dir,
         config=req.config,
@@ -2123,11 +2600,7 @@ def training_local(req: TrainingLocalRequest, response: Response):
         requested_gpus=req.requested_gpus,
         priority=req.priority,
         job_type="training",
-        job_params={
-            "rdzv_args": dict(req.rdzv_args),
-            "extra_env": dict(req.extra_env),
-            "cluster_job_id": req.cluster_job_id,
-        },
+        job_params=job_params,
     )
     queue_store.add_item(item)
     ident = cluster.self_identity()
@@ -2245,6 +2718,27 @@ class MemberSubmitSpec(BaseModel):
     nccl_socket_ifname: Optional[str] = None
 
 
+class ClusterDiLoCoSpec(BaseModel):
+    """DiLoCo composition for a multi-node submit.
+
+    When present, every per-rank training job in the bundle joins the
+    same DiLoCo group (one logical worker spanning the bundle's ranks)
+    via a shared base ``worker_id``. The PP callback derives the
+    ``_pp{rank}`` suffix itself, so the operator only needs to specify
+    the base — leaving ``worker_id`` unset has the master auto-generate
+    a memorable name.
+
+    The master also resolves the DiLoCo bearer token from a locally-
+    spawned ``diloco_server`` JobRecord and forwards it via each peer's
+    ``extra_env`` so remote peers (which don't see that record) can
+    still authenticate.
+    """
+
+    server_addr: str
+    worker_id: Optional[str] = None
+    heartbeat_interval: Optional[float] = None
+
+
 class ClusterJobSubmitRequest(BaseModel):
     project_dir: str
     config: str
@@ -2264,6 +2758,10 @@ class ClusterJobSubmitRequest(BaseModel):
     # examples from the same dataset_server (typically a dedicated data
     # host the entire LAN can reach).
     dataset_source: Optional[Dict[str, Any]] = None
+    # Optional DiLoCo composition: the bundle is one logical DiLoCo
+    # worker group, all ranks averaging through the same param-server.
+    # See ``ClusterDiLoCoSpec``.
+    diloco: Optional[ClusterDiLoCoSpec] = None
 
 
 class MemberAssignmentModel(BaseModel):
@@ -2307,6 +2805,11 @@ class ClusterJobModel(BaseModel):
     # operator can see "did this bundle actually use auto-routing"
     # without consulting per-rank env logs.
     dataset_source: Optional[Dict[str, Any]] = None
+    # DiLoCo composition (resolved on the master, see
+    # ``ClusterDiLoCoSpec``). ``None`` for plain multi-node bundles.
+    # Surfaced so the UI can label a bundle as "one DiLoCo worker
+    # group" and link to the param-server it joined.
+    diloco: Optional[Dict[str, Any]] = None
 
 
 class ClusterJobSubmitResponse(BaseModel):
@@ -2355,6 +2858,7 @@ def _to_cluster_job_model(
         members=member_models,
         status=job.status,
         dataset_source=job.dataset_source,
+        diloco=job.diloco,
         cancelled_at=job.cancelled_at,
         rolled_up_status=_rollup_cluster_status(
             job, [m.current_status for m in member_models]
@@ -2532,6 +3036,13 @@ async def _fanout_training(
     if self_id is not None and target.node_id == self_id.node_id:
         from .. import queue_store
 
+        job_params: Dict[str, Any] = {
+            "rdzv_args": dict(payload["rdzv_args"]),
+            "extra_env": dict(payload.get("extra_env") or {}),
+            "cluster_job_id": payload.get("cluster_job_id"),
+        }
+        if payload.get("diloco"):
+            job_params["diloco"] = dict(payload["diloco"])
         item = queue_store.QueueItem.new(
             project_dir=payload["project_dir"],
             config=payload["config"],
@@ -2539,11 +3050,7 @@ async def _fanout_training(
             requested_gpus=int(payload.get("requested_gpus", 1)),
             priority=int(payload.get("priority", 0)),
             job_type="training",
-            job_params={
-                "rdzv_args": dict(payload["rdzv_args"]),
-                "extra_env": dict(payload.get("extra_env") or {}),
-                "cluster_job_id": payload.get("cluster_job_id"),
-            },
+            job_params=job_params,
         )
         queue_store.add_item(item)
         return {"queue_id": item.queue_id, "node_id": self_id.node_id}
@@ -2681,6 +3188,32 @@ async def submit_cluster_job(req: ClusterJobSubmitRequest):
     except DatasetSourceError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
+    # Resolve the DiLoCo composition (if any) once on the master:
+    # 1) Pin a single base ``worker_id`` so every per-rank training job
+    #    joins the same DiLoCo group. If the operator didn't supply
+    #    one, mint a memorable name here — never let it default per-
+    #    peer at dispatch time, or the group fragments into N solo
+    #    workers and parameter averaging silently degrades.
+    # 2) Resolve the DiLoCo bearer token from a locally-spawned
+    #    diloco_server JobRecord and ship it to every peer via
+    #    extra_env. Remote peers don't see that record, so loopback
+    #    auto-discovery and the scheduler's local match both fail
+    #    there; the master is the only node that can resolve it.
+    _resolved_diloco: Optional[Dict[str, Any]] = None
+    _diloco_token: Optional[str] = None
+    if req.diloco is not None:
+        _resolved_diloco = {
+            "server_addr": req.diloco.server_addr,
+            "worker_id": (req.diloco.worker_id or "").strip() or generate_name(),
+        }
+        if req.diloco.heartbeat_interval is not None:
+            _resolved_diloco["heartbeat_interval"] = float(
+                req.diloco.heartbeat_interval
+            )
+        _diloco_token = scheduler._diloco_token_for_server_addr(
+            req.diloco.server_addr
+        )
+
     # Build per-peer payloads. ``node_rank`` is assigned by index in
     # the request order — the operator picks the order in the submit
     # modal, which usually means master = rank 0.
@@ -2721,40 +3254,60 @@ async def submit_cluster_job(req: ClusterJobSubmitRequest):
         if _dataset_env:
             for k, v in _dataset_env.items():
                 extra_env.setdefault(k, v)
-        fanout_payloads.append(
-            {
-                "project_dir": req.project_dir,
-                "config": req.config,
-                "dynamic_args": dict(req.dynamic_args),
-                "requested_gpus": spec.nproc_per_node,
-                "priority": req.priority,
-                "rdzv_args": {
-                    "nnodes": len(req.members),
-                    "node_rank": idx,
-                    "rdzv_backend": "c10d",
-                    "rdzv_endpoint": rdzv_endpoint,
-                    "rdzv_id": rdzv_id,
-                    "nproc_per_node": spec.nproc_per_node,
-                    # Skip torch's broken hostname-based host autodetection
-                    # (socket.gethostname() resolves to 127.0.1.1 on
-                    # Debian/Ubuntu via /etc/hosts, so neither node would
-                    # ever recognise itself as the rdzv host and the c10d
-                    # store would never bind). Set explicitly per-peer.
-                    "is_host": member.node_id == rdzv_node_id,
-                    # Each peer's own routable IP. Rank 0's elastic
-                    # agent writes this into the c10d store as
-                    # MASTER_ADDR (RendezvousStoreInfo.build falls back
-                    # to socket.getfqdn() otherwise, which yields a
-                    # bare hostname like "hal9000" that peers without
-                    # DNS can't resolve). Setting --local-addr on
-                    # every peer is harmless and keeps the master /
-                    # non-master code paths uniform.
-                    "local_addr": member.address,
-                },
-                "extra_env": extra_env,
-                "cluster_job_id": cluster_job_id,
-            }
-        )
+        # DiLoCo token forwarding: peers (non-master) cannot resolve
+        # the bearer for a server running on the master, so inject it
+        # here. The peer's scheduler preserves any pre-set token (see
+        # ``_diloco_env_from_job_params``) — so this value survives
+        # the local resolution pass even on the master.
+        #
+        # The ``not in extra_env`` guard is defensive: today the only
+        # extra_env keys seeded above are NCCL/Gloo/TP iface vars and
+        # the resolved dataset_source env, neither of which sets the
+        # DiLoCo token. The guard exists so a future submit-request
+        # input channel that pre-seeds extra_env (e.g. an operator-
+        # supplied bearer in the webui) wins over the master's local
+        # JobRecord match — same precedence the scheduler enforces.
+        if _diloco_token and "FORGATHER_DILOCO_SERVER_TOKEN" not in extra_env:
+            extra_env["FORGATHER_DILOCO_SERVER_TOKEN"] = _diloco_token
+        payload: Dict[str, Any] = {
+            "project_dir": req.project_dir,
+            "config": req.config,
+            "dynamic_args": dict(req.dynamic_args),
+            "requested_gpus": spec.nproc_per_node,
+            "priority": req.priority,
+            "rdzv_args": {
+                "nnodes": len(req.members),
+                "node_rank": idx,
+                "rdzv_backend": "c10d",
+                "rdzv_endpoint": rdzv_endpoint,
+                "rdzv_id": rdzv_id,
+                "nproc_per_node": spec.nproc_per_node,
+                # Skip torch's broken hostname-based host autodetection
+                # (socket.gethostname() resolves to 127.0.1.1 on
+                # Debian/Ubuntu via /etc/hosts, so neither node would
+                # ever recognise itself as the rdzv host and the c10d
+                # store would never bind). Set explicitly per-peer.
+                "is_host": member.node_id == rdzv_node_id,
+                # Each peer's own routable IP. Rank 0's elastic
+                # agent writes this into the c10d store as
+                # MASTER_ADDR (RendezvousStoreInfo.build falls back
+                # to socket.getfqdn() otherwise, which yields a
+                # bare hostname like "hal9000" that peers without
+                # DNS can't resolve). Setting --local-addr on
+                # every peer is harmless and keeps the master /
+                # non-master code paths uniform.
+                "local_addr": member.address,
+            },
+            "extra_env": extra_env,
+            "cluster_job_id": cluster_job_id,
+        }
+        # DiLoCo block: identical for every per-rank payload so the
+        # peer-side scheduler emits the same DILOCO_WORKER_ID env on
+        # every rank. The DiLoCo callback's PP-group registration then
+        # collapses all ranks into one logical group.
+        if _resolved_diloco is not None:
+            payload["diloco"] = dict(_resolved_diloco)
+        fanout_payloads.append(payload)
 
     # Fanout. Sequential — N is small (usually 2-3) and serial keeps
     # the diagnostic story simple if one peer's enqueue fails.
@@ -2799,6 +3352,7 @@ async def submit_cluster_job(req: ClusterJobSubmitRequest):
         rdzv_node_id=rdzv_node_id,
         members=assignments,
         dataset_source=req.dataset_source,
+        diloco=_resolved_diloco,
     )
     cluster_jobs.add_job(job)
     return ClusterJobSubmitResponse(

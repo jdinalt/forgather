@@ -172,6 +172,8 @@ forgather ls
 | `wsd.yaml` | 10x Chinchilla with the WSD-S scheduler from `forgather.ml.optim:WSDScheduler`. |
 | `final.yaml` | 10x Chinchilla combining the most promising knobs: Tiny Stories x SmolLM curriculum, `lr = 3e-4`, WSD-S scheduler. |
 | `pp.yaml` | Pipeline Parallel trainer variant of the baseline. |
+| `diloco.yaml` | 4-worker DiLoCo (distributed low-communication) at 1x Chinchilla, shared-memory sync backend. Aggregate token budget split across workers to match the DDPx4 per-rank schedule. |
+| `diloco_ten_chinchilla.yaml` | The `diloco.yaml` config extended to the 10x + 1x annealing budget, mirroring `ten_chinchilla.yaml`. |
 
 Unless otherwise noted below, each of the 1x Chinchilla configs uses the
 baseline LR schedule, so their loss curves are directly comparable to the
@@ -285,10 +287,13 @@ directly attributable.
 | `final.yaml` | curriculum + WSD-S + `lr` 1.5e-4 → 3e-4 (combined) | **2.244** | **9.43** | **−0.085** |
 
 The single-variable improvements all point in the same direction. Of
-the three knobs we've tested individually, **WSD-S is the largest
+the three *recipe* knobs we've tested individually, **WSD-S is the largest
 single contributor** (−0.055), with the cooldown-shape and
 curriculum-dataset changes coming in roughly equal at about a third of
-that.
+that. A larger single lever turns out to be the *parallelization strategy*:
+swapping DDPx4 for a 4-worker DiLoCo group (`diloco_ten_chinchilla.yaml`) buys
+**−0.067**, beating every recipe knob and landing second only to `final` - see
+[DiLoCo → Scaling to 11x](#scaling-to-11x-the-advantage-holds).
 
 #### `ten_chinchilla.yaml` - `output_models/ten_chinchilla`
 
@@ -299,7 +304,7 @@ Note: this run was *not* originally launched from `ten_chinchilla.yaml` -
 the config was reverse-engineered afterwards to match what actually ran.
 The run was started from the baseline with `--total-tokens 24970`, and the
 annealing phase was triggered after the fact using the new
-`--start-annealing` / `forgather control` path. The TensorBoard logs
+`--start-annealing` / `forgather job` path. The TensorBoard logs
 appear to have been updated correctly, and the JSON logs should have been
 appended to as well, though that has not been confirmed end-to-end. The
 baseline config would produce an identical training trajectory if
@@ -577,34 +582,272 @@ a matching DDP config with `dispatch_batches = True`, so the DDP and PP
 runs see exactly the same sequence of examples and can be compared
 head-to-head.
 
-### Reproducing the plots
+### DiLoCo (distributed low-communication)
 
-The four comparison plots above (`10x_chinchilla_comparison.png`,
-`10x_eval_perplexity.png`, `1x_chinchilla_comparison.png`,
-`1x_eval_perplexity.png`) are rendered by
-[`docs/plots/render.py`](docs/plots/render.py) - a small matplotlib
-script using the `forgather.ml.analysis.TrainingLog` API. The CLI
-`forgather logs plot` defaults are tuned for one or two runs; with the
-five 10x and seven 1x runs collected here, the default markers and
-linewidths obscure detail, so we render directly with thin lines, no
-markers, and heavier smoothing on the train-loss panel.
+This experiment swaps the *parallelization strategy* rather than an
+optimizer or schedule knob: instead of one DDP job all-reducing gradients
+every step across 4 GPUs, run **4 independent single-GPU workers** that
+train locally and synchronize only every **H = 20** steps via DiLoCo's
+outer optimizer (SGD with Nesterov momentum, `lr = 0.7`). The sync uses the
+**shared-memory** backend - on a single host the parameter server maps the
+same memory region the workers do and runs the outer step in place, so a
+sync round is a local memcpy rather than a network round-trip. See the
+[DiLoCo guide](../../../docs/trainers/diloco.md) for the mechanism.
+
+The point of DiLoCo is bandwidth efficiency over a slow interconnect; this
+single-host run can't show that off (every link here is a fast bus). What
+it *can* check is the **quality cost of synchronizing 1800× less often** -
+and, at this scale, whether 4 averaged replicas match one tightly-coupled
+DDP job at equal data.
+
+**Fair-comparison setup.** A DiLoCo worker is an ordinary trainer that
+computes its step budget as if standalone, so N workers would each run the
+full schedule and process N× the tokens. The `diloco.yaml` config corrects
+for this: it reads `--total-tokens` as the *aggregate* budget and divides it
+by `diloco_workers`, so each worker runs **567M tokens / 36,430 steps** -
+essentially the same per-rank schedule as each DDPx4 baseline rank (36,460
+steps; the ~0.1% / ~1.5% gaps are integer-floor rounding) - and the four
+workers together consume the same **2.27B-token (1x Chinchilla)** budget as
+the baseline. Same model (`medium.yaml`, 162M), same dataset, same
+inner-optimizer LR schedule. The only inherent difference is LR *scaling*:
+each DiLoCo worker scales its LR for a single-GPU batch while DDPx4 scales
+for the 4-GPU global batch - a property of the strategies, reconciled by the
+outer optimizer (the same caveat the
+[DiLoCo example](../../tiny_experiments/diloco/README.md) documents).
+
+![DiLoCo 4-worker vs DDPx4 baseline - train and eval loss](docs/plots/diloco_1x_comparison.png)
+
+| metric | DDPx4 baseline (`default`) | DiLoCo 4-worker (H=20) |
+|---|---|---|
+| strategy | DDP, all-reduce every step | 4 single-GPU workers, sync every 20 steps |
+| steps / GPU | 36,460 | 36,430 / worker |
+| total tokens | 2.27B | 2.27B (567M × 4) |
+| sync rounds | per-step all-reduce | 1,821 (outer SGD) |
+| per-GPU step time | 364 ms | **316 ms** |
+| wall-clock (training) | 3.68 h | **3.19 h** |
+| aggregate throughput | ~179K tok/s | **~205K tok/s** |
+| **best eval loss** | 2.651 | **2.573** |
+| **best eval perplexity** | 14.18 | **13.11** |
+
+DiLoCo finishes **0.078 eval loss (−1.1 perplexity) below the baseline**,
+and the four workers land within 0.0013 of each other (2.5729-2.5742) - the
+every-20-steps averaging keeps the replicas coherent. The eval curve
+separates below the baseline from about step 5,000 onward and never crosses
+back.
+
+That an averaged-replica run with 1,821 sync rounds *beats* an
+all-reduce-every-step baseline is consistent with the small-batch optimizer
+behaviour already seen in this project (see the `muon.yaml` notes and the
+Marek et al. reference below): each DiLoCo worker optimizes on a 16K-token
+batch versus DDPx4's 64K-token global batch, and at this 162M / 2.27B regime
+the smaller effective batch plus periodic averaging lands in a slightly
+better basin. The result conflates three things at once (sync frequency,
+effective batch, LR scaling), so it is a *quality sanity check*, not an
+attribution - but the headline is clear: at H=20 the shared-memory backend
+costs nothing in quality here, and the implementation is correct and stable
+at 4-worker / 162M scale. The natural follow-up is the longer
+`diloco_ten_chinchilla.yaml` run, where local-SGD's reported late-training
+advantage has more room to show.
+
+The plot is rendered by
+[`docs/plots/render_diloco.py`](docs/plots/render_diloco.py) (4-worker mean
+with a min/max band, against the baseline's 1x slice).
+
+#### Running it
+
+A DiLoCo run needs an initialized master model, a parameter server, and N
+workers. Use the **orchestrated path** — a running `forgather server` schedules
+the server and workers, assigns GPUs (honoring `forgather gpu` exclusions /
+priorities), and wires the auth token / TLS / `DILOCO_*` env automatically. The
+worker `diloco.yaml` config carries no server wiring, so it's the same whether
+the orchestrator or you launch it. Run from this project directory:
 
 ```bash
-# Re-render all four comparison plots (run from this project directory)
-python docs/plots/render.py
+# 1. Build the initial master model the server holds (fresh random init). This
+#    is the *model* project (medium.yaml = the 162M Llama), not this project.
+forgather -p ../../models/llama -t medium.yaml \
+    model --device cpu --save-checkpoint --safetensors \
+    --output-dir output_models/diloco_master \
+    construct
+
+# 2. Start the DiLoCo parameter server (scheduled by the forgather server):
+#    shared-memory aggregator, 4 workers, H=20. No --local-only, no manual
+#    token/port — the orchestrator manages it.
+forgather diloco server --backend shared_memory \
+    -o output_models/diloco_master -n 4 --sync-every 20 --save-every 200
+
+# 3. Submit the 4 workers as scheduled jobs. The scheduler places them on
+#    eligible GPUs and wires DILOCO_* for you; the backend (shared_memory) and
+#    sync_every are read from the server, and the aggregate budget is split
+#    across workers by the config — no --backend / --total-tokens needed.
+forgather submit --diloco --diloco-worker-count 4 -t diloco.yaml
 ```
 
-The single-run LR trace still uses `forgather logs plot`, since one run
-fits the CLI defaults fine:
+Notes:
+
+- Check **`forgather gpu status`** to see the scheduler's GPU pool (which GPUs
+  are excluded / reserved) before submitting; reserve one for another task with
+  `forgather gpu disable N`. The scheduler queues a worker if no eligible GPU is
+  free rather than colliding with an external job — don't infer availability
+  from `nvidia-smi`.
+- Workers write to `output_models/diloco_<worker_id>/`; the server's global
+  model and stats live under `output_models/diloco_master/`. Monitor with
+  `forgather diloco servers` / `forgather diloco status`, and follow a job's
+  captured output with `forgather job tail <job_id>` (`forgather job dump` to
+  dump it).
+- For the 10x + 1x run, swap step 3's config for `diloco_ten_chinchilla.yaml`
+  (the server command is unchanged — the budget is a worker-side concern).
+- See the [DiLoCo guide](../../../docs/trainers/diloco.md) and the
+  [DiLoCo example walkthrough](../../tiny_experiments/diloco/README.md) for the
+  full orchestrated flow (server discovery, TLS, multi-host).
+
+> Dev/debug only: `forgather diloco server --local-only` runs the server in the
+> foreground (own token/port, no orchestrator), and workers can be launched by
+> hand with `DILOCO_SERVER` / `FORGATHER_DILOCO_SERVER_TOKEN` /
+> `DILOCO_BACKEND=shared_memory` / `DILOCO_WORKER_ID` set and `forgather -t
+> diloco.yaml train -d <gpu>`. Use this only for local iteration; it forgoes
+> scheduling, GPU-pool awareness, and central logging.
+
+#### Runtime: trading the per-step all-reduce for an occasional sync
+
+The quality result is the headline, but the *runtime* result is the one that
+generalizes - and it turns on the interconnect. This box is **PCIe, no
+NVLink**, which is the regime where conventional DDP starts to hurt: DDP
+all-reduces every parameter's gradient across all ranks **on every step**, and
+on PCIe that reduction is slow. DiLoCo's whole premise is to pay that cost
+rarely instead of constantly.
+
+Both runs do identical per-GPU work (16,384 tokens/step) on the same 4 GPUs
+for the same 2.27B tokens, so the per-step gap is pure synchronization
+overhead:
+
+- **DDPx4: 364 ms/step.** A per-step all-reduce of all 162M gradients across 4
+  ranks over PCIe - call it ~88 ms/step of the total.
+- **DiLoCo: 316 ms/step.** No per-step coordination; the workers run
+  independently and synchronize once every H = 20 steps through the
+  shared-memory region plus a CPU outer step.
+
+DiLoCo finishes **~13% sooner (3.19 h vs 3.68 h)** and pushes ~205K tok/s vs
+~179K.
+
+The DiLoCo sync is **not free**, though - and at H = 20 it is a real fraction
+of the budget. Each round moves the pseudo-gradient GPU→host (bf16, ~324 MB)
+and the refreshed master host→GPU (fp32, ~648 MB) over the same PCIe bus, plus
+the CPU outer-SGD step over 162M parameters. A microbenchmark of those legs on
+this hardware puts the worker-blocking cost on the order of tens of ms/step
+*amortized* at H = 20 (≈13% of wall-clock, ≈20-25 min over the run). It already
+fits inside the 316 ms/step average - i.e. the 3.19 h is the sync-paid number,
+not an idealization.
+
+The lever is **H**, and it asymmetrically favors DiLoCo:
+
+- DiLoCo's sync cost amortizes as roughly `(per-round cost) / H` - so raising
+  H from 20 → 100 → 500 drives it from ~tens of ms/step toward ~1 ms/step,
+  approaching the pure-compute floor (~276 ms/step here).
+- DDP's all-reduce **does not amortize** - it is paid every step regardless.
+
+So the runtime gap *widens* with H (as long as eval quality holds across the
+longer drift between syncs - the thing to watch), and it compounds in exactly
+the directions where DDP is weakest: the all-reduce volume grows with **model
+size**, and **across hosts** the per-step reduction moves from PCIe to the
+network while DiLoCo's per-H sync keeps its shape. A 162M model on single-host
+PCIe is the conservative end of this, and it already points the right way - a
+larger model, a higher H, or a multi-host run would all be expected to widen
+the margin.
+
+Two measurement caveats: the two runs were collected months apart on the same
+machine (possible differing background load), so treat the ~13% as indicative;
+and only the upload/outer/download *decomposition* above is a microbenchmark
+estimate - the per-round sync *total* now logs inline as the `sync_s` column
+(the 11x run below measured ≈1.2-1.6 s/round at H=20), so an H-sweep would make
+this table quantitative end-to-end.
+
+#### Scaling to 11x: the advantage holds
+
+Does the 1x edge survive a long run? The 4-worker config was run at the full
+10x + 1x annealing budget (`diloco_ten_chinchilla.yaml`: 24.97B aggregate
+tokens, H=20, ~36h) - the DiLoCo counterpart of `ten_chinchilla`. It does, and
+cleanly:
+
+![DiLoCo 11x vs the DDPx4 10x runs](docs/plots/diloco_11x_comparison.png)
+
+| run | recipe | best eval | perplexity | Δ vs ten_chinchilla |
+|---|---|---|---|---|
+| `final` | DDP, WSD-S + curriculum + lr 3e-4 (three knobs) | **2.244** | 9.43 | −0.085 |
+| **`diloco_ten_chinchilla`** | **4-worker DiLoCo, H=20, plain recipe** | **2.262** | **9.60** | **−0.067** |
+| `wsd` | DDP, WSD-S | 2.274 | 9.72 | −0.055 |
+| `long_cooldown` | DDP, cooldown 0.7 | 2.308 | 10.05 | −0.021 |
+| `tiny_x_small_lm` | DDP, curriculum | 2.309 | 10.06 | −0.020 |
+| `ten_chinchilla` | DDP, plain (DiLoCo's matched baseline) | 2.329 | 10.27 | — |
+
+Two things stand out:
+
+- **The gain holds at 10x.** Against its matched DDP baseline (`ten_chinchilla`,
+  identical recipe and 24.97B-token budget), DiLoCo lands **−0.067 eval loss** -
+  almost exactly the 1x margin (−0.078). It isn't a small-scale artifact; it
+  carries to the long run, at ~13% less wall-clock. The four workers finished
+  within 0.0003 eval of each other (2.2620–2.2623) - H=20 keeps the replicas
+  essentially identical.
+- **As a single change, the parallelization strategy is the *largest* lever.**
+  Read DiLoCo as one more single-variable change from `ten_chinchilla` (DDPx4 →
+  4-worker DiLoCo): its −0.067 beats *every* other single knob in the 10x table,
+  including WSD-S (−0.055), and lands second overall - behind only `final`,
+  which stacks three tuned techniques DiLoCo never used (it ran the plain
+  InfiniteLR recipe, `lr 1.5e-4`, no curriculum).
+
+Same caveat as the 1x: the strategy swap also shifts the effective batch and LR
+scaling, so −0.067 is a *strategy* delta, not a clean attribution. But the
+practical reading is hard to miss - on this 162M / 24.97B setup, swapping DDP
+for 4-worker DiLoCo bought more than any single LR or dataset knob, and that it
+did so on the *plain* recipe is the strongest hint that it **stacks**: a
+`final`-knobs-plus-DiLoCo run is the obvious next experiment.
+
+This run also exercised the orchestrated product path end-to-end at 36h scale
+(scheduled `diloco server` + `submit --diloco --diloco-worker-count 4`, cluster
+dataset routing, GPU-pool exclusion) with no errors over 20,052 sync rounds.
+
+### Reproducing the plots
+
+The plots are rendered from a **source-controlled data file**, not from the
+run logs directly. The trained runs live under `output_models/` (gitignored),
+so the curves behind these plots - weeks of GPU time - would otherwise exist
+only on the machine that produced them. Instead the loss / LR / grad-norm
+curves are extracted into a committed
+[`docs/plots/curves.csv`](docs/plots/curves.csv) (long format:
+`run,metric,step,value`), so the plots regenerate from a clean checkout and the
+raw curves are inspectable without re-running anything.
 
 ```bash
-# 10x ten_chinchilla alone, loss + LR on secondary axis.
-# Single-run --loss-curves draws the LR trace; the outlier-aware y-axis
-# default focuses on the tail instead of the warmup peak.
+# Re-render every plot from the committed curves.csv (run from this project dir)
+python docs/plots/render.py          # the 10x / 1x comparison + perplexity + LR plots
+python docs/plots/render_diloco.py   # the DiLoCo-vs-DDPx4 comparison
+```
+
+`render.py` reads `curves.csv` via the small
+[`docs/plots/curves_data.py`](docs/plots/curves_data.py) helper and draws thin,
+marker-less lines (the CLI `forgather logs plot` defaults are tuned for one or
+two runs and get noisy with the five 10x and seven 1x runs here). The
+train-smoothing windows are sized for the downsampled CSV resolution; the eval
+series are kept full-resolution.
+
+To fold a **new** run into the committed data, re-run the extractor on a machine
+that still has the run logs (it reads each run's `trainer_logs.json` under
+`output_models/` and rewrites `curves.csv`):
+
+```bash
+python docs/plots/extract_curves.py
+```
+
+`render.py` is the canonical source for `10x_ten_chinchilla_lr.png`. To explore
+a single run interactively from its raw log (when you still have it), use
+`forgather logs plot` — point `--output` at a scratch path so it doesn't clobber
+the committed image:
+
+```bash
 forgather logs plot \
     output_models/ten_chinchilla/runs/log_2026-04-02T00-02-58/trainer_logs.json \
     --loss-curves --smooth 10 \
-    --output docs/plots/10x_ten_chinchilla_lr.png
+    --output /tmp/ten_chinchilla_lr.png
 ```
 
 Flags worth knowing (full reference in
@@ -655,7 +898,13 @@ forgather tb --all -- --bind_all   # all interfaces
 ```
 
 External control of a running job (save / stop / abort / trigger
-annealing) uses the standard `forgather control` commands - see
+annealing) uses the standard `forgather job` commands. These work against
+any run that exposes a control endpoint -- including a plain foreground
+`forgather train` -- as long as the forgather server is running (typically
+on the same host); the server discovers the trainer's endpoint and relays
+commands to it. A running server is `forgather job`'s only requirement;
+`--schedule` (or `forgather submit`) is for when you additionally want the
+scheduler to queue and manage the run. See
 [Trainer Control](../../../trainers/trainer-control.md).
 
 ## References

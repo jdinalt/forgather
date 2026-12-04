@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import {
   AddDatasetServerRequest,
@@ -19,6 +19,7 @@ import {
   type SelectedLeaf,
 } from "./DatasetsExploreTab";
 import { ModalBackdrop } from "./ModalBackdrop";
+import { useDemoMode } from "../demoMode";
 
 type SubTab = "servers" | "explore";
 
@@ -71,12 +72,27 @@ interface DatasetsPanelProps {
    *  so the same flow works whether the trigger came from inside
    *  this panel or from the Cluster view. */
   onOpenInExplore?: (leaf: SelectedLeaf) => void;
+  /** Hand a chunk of text up to the parent so it can swap to the
+   *  Inference > Analyze tab and kick off scoring. Wired into the
+   *  cell context menu in DatasetsExploreTab. */
+  onAnalyzeText?: (text: string) => void;
+  /** Cross-section pre-select from the Jobs view's "Open in Datasets"
+   *  button: switch to the Servers sub-tab and select the local
+   *  server with this queue_id. Same key-nonce pattern as
+   *  pendingExplore / pendingAnalyze. */
+  pendingServerPick?: { queueId: string; key: number } | null;
+  /** Called by DatasetServersTab once the matching row was selected,
+   *  so App can clear pending state. */
+  onServerPickConsumed?: () => void;
 }
 
 export function DatasetsPanel({
   pendingExplore,
   onPreselectConsumed,
   onOpenInExplore,
+  onAnalyzeText,
+  pendingServerPick,
+  onServerPickConsumed,
 }: DatasetsPanelProps = {}) {
   // Detect cluster mode via the same query the App-level gate uses.
   // TanStack dedups by ``queryKey`` so this doesn't cost an extra HTTP
@@ -96,6 +112,12 @@ export function DatasetsPanel({
   useEffect(() => {
     if (pendingExplore) setTab("explore");
   }, [pendingExplore]);
+  // Symmetric handler for a "Open in Datasets" click from the Jobs
+  // view's dataset-server card: flip to the Servers sub-tab so the
+  // row pre-select inside DatasetServersTab is visible.
+  useEffect(() => {
+    if (pendingServerPick) setTab("servers");
+  }, [pendingServerPick]);
   const openInExplore = (leaf: SelectedLeaf) => {
     setTab("explore");
     onOpenInExplore?.(leaf);
@@ -153,7 +175,11 @@ export function DatasetsPanel({
           overflow: "auto",
         }}
       >
-        <DatasetServersTab onOpenInExplore={openInExplore} />
+        <DatasetServersTab
+          onOpenInExplore={openInExplore}
+          pendingServerPick={pendingServerPick}
+          onServerPickConsumed={onServerPickConsumed}
+        />
       </div>
       <div
         style={{
@@ -169,6 +195,7 @@ export function DatasetsPanel({
           clusterActive={clusterActive}
           preselect={pendingExplore ?? null}
           onPreselectConsumed={onPreselectConsumed}
+          onAnalyzeText={onAnalyzeText}
         />
       </div>
     </div>
@@ -622,9 +649,19 @@ interface DatasetServersTabProps {
   /** Click-through for table rows / split links. Builds a SelectedLeaf
    *  in the right shape for the Explore tab to seed its own state. */
   onOpenInExplore: (leaf: SelectedLeaf) => void;
+  /** Cross-section pre-select from the Jobs view's "Open in Datasets"
+   *  button. Same retry-on-list-update pattern as the inference
+   *  panel's pendingServerPick. */
+  pendingServerPick?: { queueId: string; key: number } | null;
+  onServerPickConsumed?: () => void;
 }
 
-function DatasetServersTab({ onOpenInExplore }: DatasetServersTabProps) {
+function DatasetServersTab({
+  onOpenInExplore,
+  pendingServerPick,
+  onServerPickConsumed,
+}: DatasetServersTabProps) {
+  const demoMode = useDemoMode();
   const qc = useQueryClient();
   const localsQ = useQuery({
     queryKey: ["dataset-servers-local"],
@@ -639,7 +676,11 @@ function DatasetServersTab({ onOpenInExplore }: DatasetServersTabProps) {
   const [selected, setSelected] = useState<SelectedServer | null>(null);
   const [addOpen, setAddOpen] = useState(false);
 
-  const localServers = localsQ.data ?? [];
+  // Hide JobRecord entries for servers whose process has exited — they
+  // can't be queried and only confuse the operator. The selection-
+  // cleanup useEffect below transparently clears any selection on a
+  // server that disappears here.
+  const localServers = (localsQ.data ?? []).filter((s) => s.alive);
   const userServers = usersQ.data ?? [];
 
   // When the selected entry disappears (e.g. a spawned server exits,
@@ -681,6 +722,27 @@ function DatasetServersTab({ onOpenInExplore }: DatasetServersTabProps) {
       alive: s.alive,
     });
   };
+
+  // Cross-section pre-select from the Jobs view. Retries on each
+  // localServers update until the matching row is in the alive-
+  // filtered list — the user just clicked "Open in Datasets" so the
+  // row should already be in the most recent poll. Per-key dedup so
+  // flipping back into Datasets later doesn't re-fire stale picks.
+  const lastServerPickKeyRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!pendingServerPick) return;
+    if (pendingServerPick.key === lastServerPickKeyRef.current) return;
+    const found = localServers.find(
+      (s) => s.queue_id === pendingServerPick.queueId,
+    );
+    if (!found) return;
+    lastServerPickKeyRef.current = pendingServerPick.key;
+    onPickLocal(found);
+    onServerPickConsumed?.();
+    // onPickLocal / onServerPickConsumed are stable enough — the
+    // localServers change is the trigger that actually matters.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingServerPick, localServers]);
   const onPickUser = (s: DatasetServerUser) => {
     setSelected({
       key: { kind: "user", id: s.id },
@@ -756,7 +818,7 @@ function DatasetServersTab({ onOpenInExplore }: DatasetServersTabProps) {
                   {s.has_auth_token && (
                     <span className="muted">· auth ✓</span>
                   )}
-                  {s.alive && (
+                  {s.alive && !demoMode && (
                     <button
                       className="secondary"
                       style={{ marginLeft: "auto" }}
@@ -787,7 +849,12 @@ function DatasetServersTab({ onOpenInExplore }: DatasetServersTabProps) {
           <button
             style={{ marginLeft: 12 }}
             onClick={() => setAddOpen(true)}
-            title="Register a remote dataset_server URL"
+            disabled={demoMode}
+            title={
+              demoMode
+                ? "Read-only demo mode — server registry is locked"
+                : "Register a remote dataset_server URL"
+            }
           >
             + Add server
           </button>
@@ -818,7 +885,9 @@ function DatasetServersTab({ onOpenInExplore }: DatasetServersTabProps) {
                     <span className="muted">· auth ✓</span>
                   )}
                   <button
-                    className="tiny"
+                    // ``destructive`` class so the global demo-mode CSS
+                    // rule disables this row's remove control.
+                    className="tiny destructive"
                     style={{ marginLeft: "auto" }}
                     onClick={(e) => {
                       e.stopPropagation();
@@ -1746,6 +1815,7 @@ function AddServerModal({
   onClose: () => void;
   onAdded: () => void;
 }) {
+  const demoMode = useDemoMode();
   const [label, setLabel] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
   const [authToken, setAuthToken] = useState("");
@@ -1882,35 +1952,47 @@ function AddServerModal({
                   the Inference Model panel uses. */}
               <div className="path-field">
                 <input
-                  type={showAuthToken ? "text" : "password"}
+                  // Mirror AddInferenceServerModal: in demo mode force
+                  // masked + read-only and hide Show / Copy so a
+                  // pre-filled token can't be revealed.
+                  type={demoMode || !showAuthToken ? "password" : "text"}
                   className="wide"
-                  value={authToken}
+                  value={demoMode ? "" : authToken}
                   onChange={(e) => setAuthToken(e.target.value)}
-                  placeholder="optional — leave blank if the server runs --no-auth"
+                  readOnly={demoMode}
+                  placeholder={
+                    demoMode
+                      ? "Token entry disabled in demo mode"
+                      : "optional — leave blank if the server runs --no-auth"
+                  }
                   autoComplete="new-password"
                   spellCheck={false}
                   name="ds-auth-token"
                 />
-                <button
-                  type="button"
-                  className="secondary"
-                  onClick={() => setShowAuthToken((v) => !v)}
-                  title={showAuthToken ? "Hide token" : "Show token"}
-                >
-                  {showAuthToken ? "Hide" : "Show"}
-                </button>
-                <button
-                  type="button"
-                  className="secondary"
-                  onClick={() => {
-                    if (!authToken) return;
-                    navigator.clipboard?.writeText(authToken).catch(() => {});
-                  }}
-                  disabled={!authToken}
-                  title="Copy token to clipboard"
-                >
-                  Copy
-                </button>
+                {!demoMode && (
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() => setShowAuthToken((v) => !v)}
+                    title={showAuthToken ? "Hide token" : "Show token"}
+                  >
+                    {showAuthToken ? "Hide" : "Show"}
+                  </button>
+                )}
+                {!demoMode && (
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() => {
+                      if (!authToken) return;
+                      navigator.clipboard?.writeText(authToken).catch(() => {});
+                    }}
+                    disabled={!authToken}
+                    title="Copy token to clipboard"
+                  >
+                    Copy
+                  </button>
+                )}
               </div>
             </label>
           </div>
@@ -1959,7 +2041,12 @@ function AddServerModal({
             <button
               type="button"
               onClick={() => void submit()}
-              disabled={pending || !baseUrl.trim()}
+              disabled={demoMode || pending || !baseUrl.trim()}
+              title={
+                demoMode
+                  ? "Read-only demo mode — try the live tool to register a server"
+                  : undefined
+              }
             >
               {pending ? "Adding…" : "Add"}
             </button>

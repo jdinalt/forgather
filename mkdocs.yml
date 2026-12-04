@@ -28,6 +28,11 @@ exclude_docs: |
   __pycache__/
   .forgather_history
   *.pyc
+  # Pre-rendered cache produced by ``forgather docs build`` for the
+  # webui docs viewer. Excluded from the real mkdocs build because the
+  # mkdocstrings plugin already expands ``:::`` directives at render
+  # time; including these would double-render API pages.
+  .built/
 
 # Files that exist in docs/ as cross-link targets but are reachable
 # only through inline links from primary nav pages. Listing them here
@@ -44,6 +49,8 @@ not_in_nav: |
   syntax_highlighting/**
   tools/**
   trainers/diloco-architecture.md
+  trainers/diloco-architecture-runtime.md
+  trainers/diloco-architecture-reference.md
   trainers/distributed-eval-zero-batches.md
   tutorials/dynamic_lm/README.md
   tutorials/hp_lovecraft_project/4k_spike_investigation.md
@@ -141,7 +148,11 @@ nav:
     - Pipeline Parallel: trainers/pipeline-parallel.md
     - Trainer Control: trainers/trainer-control.md
     - Performance Metrics: trainers/training-performance-metrics.md
-    - DiLoCo: trainers/diloco.md
+    - DiLoCo:
+      - Overview: trainers/diloco.md
+      - CLI Reference: trainers/diloco-cli.md
+      - Sync Backends: trainers/diloco-backends.md
+      - Programmatic API & Advanced: trainers/diloco-advanced.md
     - FP8 Training: trainers/fp8-training.md
     - TorchTitan: trainers/torchtitan.md
     - Adafactor Triton: trainers/adafactor-triton-performance.md
@@ -209,5 +220,5 @@ nav:
     - Overview: release-notes/README.md
     # Version labels must be quoted — bare 1.2.0 is parsed by YAML as
     # the float 1.2 (trailing .0 dropped) and renders as "1.2" in nav.
-    - "1.2.1": release-notes/v1.2.1.md
+    - "1.3.0": release-notes/v1.3.0.md
     - "1.2.0": release-notes/v1.2.0.md

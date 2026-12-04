@@ -193,6 +193,51 @@ class TestWorkerDeath(_ServerTestBase):
         finally:
             server.stop()
 
+    def test_death_below_min_workers_does_not_abort(self):
+        """A drop below min_workers PAUSES (quorum gate), it does NOT abort: no
+        save_and_stop is relayed to the survivors, and there's no abort flag."""
+        sd = _make_state_dict()
+        server = self._make_server(
+            sd, num_workers=3, min_workers=3, heartbeat_timeout=0
+        )
+        server.start()
+        try:
+            client = DiLoCoClient(f"localhost:{server.port}")
+            client.register("w1", {})
+            client.register("w2", {})
+            client.register("w3", {})
+
+            # One death drops live count to 2 < min_workers=3.
+            server._handle_worker_death("w1")
+
+            # No abort: survivors carry NO stop command, and the run isn't
+            # marked stopped — it's a recoverable pause.
+            assert not hasattr(server, "_min_workers_aborted")
+            self.assertIsNone(server._workers["w2"].pending_command)
+            self.assertIsNone(server._workers["w3"].pending_command)
+            # And the server now reports it's below quorum (the worker gate reads
+            # this off the heartbeat to idle).
+            self.assertTrue(server._below_min_workers())
+        finally:
+            server.stop()
+
+    def test_below_min_workers_helper(self):
+        """_below_min_workers reflects registered-vs-min_workers."""
+        sd = _make_state_dict()
+        server = self._make_server(
+            sd, num_workers=2, min_workers=2, heartbeat_timeout=0
+        )
+        server.start()
+        try:
+            self.assertTrue(server._below_min_workers())  # 0 registered
+            client = DiLoCoClient(f"localhost:{server.port}")
+            client.register("w1", {})
+            self.assertTrue(server._below_min_workers())  # 1 < 2
+            client.register("w2", {})
+            self.assertFalse(server._below_min_workers())  # 2 >= 2
+        finally:
+            server.stop()
+
     def test_death_tracks_total_deaths(self):
         """Server tracks total worker deaths for status reporting."""
         sd = _make_state_dict()
@@ -272,6 +317,54 @@ class TestBarrierRelease(_ServerTestBase):
                 "e", error, f"Worker A submission failed: {error.get('e')}"
             )
             self.assertIn("params", result)
+        finally:
+            server.stop()
+
+    def test_death_below_min_workers_does_not_release_partial(self):
+        """Quorum gate on the death path: min_workers=2, A submits, B dies ->
+        the barrier must NOT release (1 < 2 contributors). No partial outer step;
+        A stays parked (paused) until quorum returns or shutdown."""
+        sd = _make_state_dict()
+        server = self._make_server(
+            sd, num_workers=2, min_workers=2, heartbeat_timeout=0
+        )
+        server.start()
+        try:
+            client_a = DiLoCoClient(f"localhost:{server.port}", timeout=10)
+            client_b = DiLoCoClient(f"localhost:{server.port}", timeout=10)
+            client_a.register("worker_a", {})
+            client_b.register("worker_b", {})
+
+            result = {}
+            error = {}
+
+            def submit_a():
+                try:
+                    pg = {name: torch.zeros_like(p) for name, p in sd.items()}
+                    result["params"] = client_a.submit_pseudogradients("worker_a", pg)
+                except Exception as e:
+                    error["e"] = e
+
+            t = threading.Thread(target=submit_a)
+            t.start()
+            time.sleep(0.5)  # let A's submission reach the barrier
+
+            round_before = server._sync_round
+            server._handle_worker_death("worker_b")  # drops to 1 < min_workers=2
+
+            # A must NOT be released with a partial (1-contributor) step.
+            t.join(timeout=2)
+            self.assertTrue(
+                t.is_alive(), "A should stay parked below quorum (no partial step)"
+            )
+            self.assertNotIn("params", result)
+            self.assertEqual(server._sync_round, round_before)  # no outer step
+
+            # Teardown: the shutdown-break releases the parked worker cleanly.
+            server._shutting_down = True
+            with server._sync_cond:
+                server._sync_cond.notify_all()
+            t.join(timeout=5)
         finally:
             server.stop()
 
@@ -371,7 +464,17 @@ class TestWorkerReconnection(_ServerTestBase):
     """Test worker reconnection after server restart or network failure."""
 
     def test_worker_reconnect_re_registers(self):
-        """_reconnect() re-registers and gets fresh global params."""
+        """_reconnect() re-registers and gets fresh global params after
+        the previous registry entry has been cleared.
+
+        Under the worker_id-uniqueness rule (see
+        docs/design/diloco-work-unit-dispatch.md), the server refuses a
+        second register for an already-registered worker_id with 409.
+        DiLoCoWorker._reconnect() swallows that error silently (it's
+        wrapped in a broad except), so to exercise the success path the
+        test must clear the registry entry first — same as the eviction
+        / explicit-deregister recovery paths an operator would use.
+        """
         torch.manual_seed(42)
         model = TinyModel(dim=8)
         optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
@@ -389,7 +492,13 @@ class TestWorkerReconnection(_ServerTestBase):
             )
             worker.start()
 
-            # Reconnect
+            # Simulate eviction (heartbeat-timeout path) so the
+            # worker_id is free for re-register. Without this, the
+            # re-register inside _reconnect() would hit 409, get
+            # swallowed by the broad except, and _reconnections would
+            # stay at 0.
+            server._handle_worker_death(worker.worker_id)
+
             initial_reconnections = worker._reconnections
             worker._reconnect()
 
@@ -399,8 +508,11 @@ class TestWorkerReconnection(_ServerTestBase):
         finally:
             server.stop()
 
-    def test_re_registration_replaces_old_entry(self):
-        """Re-registering a worker replaces its old entry (no duplicates)."""
+    def test_re_registration_refused_with_409(self):
+        """A second registration of an already-live worker_id is refused
+        with 409 (worker_id is the server's uniqueness proxy — see
+        docs/design/diloco-work-unit-dispatch.md). The original
+        WorkerInfo entry is preserved unchanged."""
         sd = _make_state_dict()
         server = self._make_server(sd, num_workers=1, heartbeat_timeout=0)
         server.start()
@@ -408,11 +520,19 @@ class TestWorkerReconnection(_ServerTestBase):
             client = DiLoCoClient(f"localhost:{server.port}")
             client.register("w1", {"hostname": "host1"})
             self.assertEqual(len(server._workers), 1)
+            self.assertEqual(server._workers["w1"].hostname, "host1")
 
-            # Re-register with different hostname
-            client.register("w1", {"hostname": "host2"})
+            # Second register with same worker_id should fail. The
+            # DiLoCoClient wraps the HTTPError as ConnectionError; the
+            # 409 status is sniff-checked via the message.
+            with self.assertRaises(ConnectionError) as ctx:
+                client.register("w1", {"hostname": "host2"})
+            self.assertIn("HTTP 409", str(ctx.exception))
+            self.assertIn("already registered", str(ctx.exception))
+
+            # Original entry is intact (no replace-on-collide).
             self.assertEqual(len(server._workers), 1)
-            self.assertEqual(server._workers["w1"].hostname, "host2")
+            self.assertEqual(server._workers["w1"].hostname, "host1")
         finally:
             server.stop()
 
@@ -719,7 +839,12 @@ class TestEdgeCases(_ServerTestBase):
             server.stop()
 
     def test_worker_sync_metrics_include_retry_fields(self):
-        """sync_metrics includes retry and reconnection counters."""
+        """sync_metrics includes retry and reconnection counters.
+
+        Reconnect needs the worker_id free in the registry for the
+        re-register to succeed (see test_worker_reconnect_re_registers
+        for the design context).
+        """
         torch.manual_seed(42)
         model = TinyModel(dim=8)
         optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
@@ -742,7 +867,9 @@ class TestEdgeCases(_ServerTestBase):
             self.assertNotIn("diloco/sync_retries", metrics)
             self.assertNotIn("diloco/reconnections", metrics)
 
-            # Simulate a reconnection
+            # Simulate a reconnection — clear the registry entry first
+            # (see test_worker_reconnect_re_registers).
+            server._handle_worker_death(worker.worker_id)
             worker._reconnect()
             metrics = worker.sync_metrics
             self.assertEqual(metrics["diloco/reconnections"], 1)

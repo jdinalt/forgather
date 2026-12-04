@@ -9,11 +9,10 @@ for the full reference).
 > **Prefer a web UI?** Forgather ships with a single-user web frontend
 > over the same APIs the CLI uses — project browsing, queued training,
 > live GPU monitoring, log viewing, an in-browser editor, and a chat
-> client against served models. If that sounds more useful than the
-> CLI to you, jump straight to the
+> client against served models. The
 > [**Forgather server walkthrough**](../guides/forgather-server-walkthrough.md)
-> — it's an end-to-end tour from a fresh install to chatting with a
-> small model you train along the way.
+> is the recommended starting point — an end-to-end tour from a fresh
+> install to chatting with a small model you train along the way.
 >
 > ![Forgather server first-load view](../guides/screenshots/05-trefs-graph.png)
 
@@ -73,10 +72,10 @@ Results are written to `output_models/tiny_llama/evals/` as Markdown and JSON.
 | `forgather logs summary` | Print summary statistics for the latest training run |
 | `forgather logs plot` | Generate training metric plots |
 | `forgather -t CONFIG eval test NAME` | Run a named evaluation config on the trained model |
-| `forgather inf server -c -m PATH` | Start the inference server (`-c` = load latest checkpoint) |
+| `forgather inf server --from-checkpoint -m PATH` | Serve a model via the scheduler (`--from-checkpoint` loads the latest native checkpoint; add `--local-only` to run in the foreground) |
 | `forgather inf client` | Start the interactive inference client |
-| `forgather control list` | List running training jobs |
-| `forgather control stop JOB_ID` | Gracefully stop a running job |
+| `forgather job list` | List queued and running jobs |
+| `forgather job stop JOB_ID` | Gracefully stop a running job |
 | `forgather checkpoint link` | Symlink latest checkpoint for plain `from_pretrained` loading |
 | `forgather -i` | Start an interactive shell with tab completion |
 
@@ -150,7 +149,7 @@ in before each build; see `tools/forgather_server/README.md` for
 the mechanics.
 
 The Docker image runs `./build-webui.sh` automatically as a
-post-step in `docker/build`, so the dist bundle is already in
+post-step in `./fgd build`, so the dist bundle is already in
 place when you enter the container — no manual build needed under
 that workflow.
 
@@ -184,6 +183,8 @@ immediately. Pause anytime with the ⏸ button in the sidebar header.
 
 If your development box is remote, use SSH local-port forwarding so
 the browser on your laptop can reach the server's localhost ports.
+(Alternatively, serve HTTPS on the network and skip the tunnel — see
+[Reaching a remote host](../guides/forgather-server-walkthrough.md#reaching-a-remote-host).)
 The Forgather server itself listens on **8765**; the services it
 spawns each pick a canonical default port so existing port-forward
 configs keep working without per-host rebinds:

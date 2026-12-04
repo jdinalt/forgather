@@ -40,7 +40,7 @@ def test_stateful_checkpoint_restore(num_workers):
     """
     # Load dataset
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
     ids = ids.shuffle(seed=42, buffer_size=0)
 
@@ -62,7 +62,7 @@ def test_stateful_checkpoint_restore(num_workers):
 
     # Create NEW dataloader (fresh state)
     ids_fresh = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
     ids_fresh = ids_fresh.shuffle(seed=42, buffer_size=0)
     dataloader_fresh = StatefulDataLoader(
@@ -83,7 +83,7 @@ def test_stateful_checkpoint_restore(num_workers):
 
     # Create NEW dataloader with restore
     ids_restored = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
     ids_restored = ids_restored.shuffle(seed=42, buffer_size=0)
     dataloader_restored = StatefulDataLoader(
@@ -130,7 +130,7 @@ def test_stateful_checkpoint_restore(num_workers):
 def test_fast_load_basic():
     """Test basic dataset loading functionality."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
 
     # Check it's iterable
@@ -156,7 +156,7 @@ def test_fast_load_basic():
 def test_shuffle():
     """Test shuffle functionality."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
     ids_shuffled = ids.shuffle(seed=42)
 
@@ -177,7 +177,7 @@ def test_shuffle():
 def test_shuffle_buffer():
     """Test shuffle buffer provides different ordering."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:100]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:100]"
     )
 
     # Shard-level shuffle only (no buffer)
@@ -202,7 +202,7 @@ def test_shuffle_buffer():
 def test_shuffle_buffer_different_seeds():
     """Test shuffle buffer with different seeds produces different orders."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:100]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:100]"
     )
 
     # Same buffer size, different seeds
@@ -234,7 +234,7 @@ def test_shuffle_buffer_different_seeds():
 def test_shuffle_buffer_checkpoint():
     """Test shuffle buffer works with checkpointing."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:100]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:100]"
     )
 
     # Apply shuffle with buffer
@@ -261,7 +261,7 @@ def test_shuffle_buffer_checkpoint():
 
     # Create fresh dataloader and restore
     ids_restored = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:100]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:100]"
     )
     ids_restored_shuffled = ids_restored.shuffle(seed=42, buffer_size=10)
     dataloader_restored = StatefulDataLoader(
@@ -280,7 +280,7 @@ def test_shuffle_buffer_checkpoint():
 def test_shuffle_buffer_with_map():
     """Test shuffle buffer works with map operations."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:100]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:100]"
     )
 
     # Apply shuffle with buffer, then map
@@ -307,7 +307,7 @@ def test_shuffle_buffer_with_map():
 def test_shuffle_buffer_with_shard():
     """Test shuffle buffer works with sharding."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:100]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:100]"
     )
 
     # Apply shuffle with buffer, then shard
@@ -332,7 +332,7 @@ def test_shuffle_buffer_with_shard():
 def test_shuffle_buffer_size_zero():
     """Test that buffer_size=0 disables example-level shuffling."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:100]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:100]"
     )
 
     # Disable example-level shuffling
@@ -354,7 +354,7 @@ def test_shuffle_buffer_size_zero():
 def test_shuffle_buffer_size_none():
     """Test that buffer_size=None disables example-level shuffling."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:100]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:100]"
     )
 
     # Disable example-level shuffling
@@ -376,7 +376,7 @@ def test_shuffle_buffer_size_none():
 def test_shuffle_buffer_large_buffer():
     """Test shuffle buffer with buffer larger than dataset."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:50]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:50]"
     )
 
     # Buffer larger than dataset
@@ -393,7 +393,7 @@ def test_shuffle_buffer_large_buffer():
 def test_shuffle_buffer_reproducibility():
     """Test shuffle buffer is reproducible with same seed."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:100]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:100]"
     )
 
     # Same seed should produce same ordering
@@ -413,7 +413,7 @@ def test_shuffle_buffer_reproducibility():
 def test_shard():
     """Test sharding functionality for DDP."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
 
     # Test single shard (should always work)
@@ -440,7 +440,7 @@ def test_shard():
 def test_example_level_sharding():
     """Test example-level sharding with num_shards > num_files."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
     total_examples = len(ids)
 
@@ -478,7 +478,7 @@ def test_example_level_sharding():
 def test_shard_auto_mode():
     """Test auto mode selection for sharding."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
 
     # With 1 file and 2 shards, auto should use example-level sharding
@@ -505,7 +505,7 @@ def test_shard_auto_mode():
 def test_example_sharding_lengths():
     """Test that __len__ works correctly with example-level sharding."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
     total_examples = len(ids)
 
@@ -535,7 +535,7 @@ def test_example_sharding_lengths():
 def test_example_sharding_checkpoint(num_workers):
     """Test checkpoint compatibility with example-level sharding."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
 
     # Shard with example-level mode
@@ -559,7 +559,7 @@ def test_example_sharding_checkpoint(num_workers):
 
     # Create fresh dataloader to get expected batch
     ids_fresh = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
     ids_fresh_shard = ids_fresh.shard(num_shards=2, index=0)
     dataloader_fresh = StatefulDataLoader(
@@ -579,7 +579,7 @@ def test_example_sharding_checkpoint(num_workers):
 
     # Restore and verify
     ids_restored = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
     ids_restored_shard = ids_restored.shard(num_shards=2, index=0)
     dataloader_restored = StatefulDataLoader(
@@ -607,7 +607,7 @@ def test_example_sharding_checkpoint(num_workers):
 def test_virtual_split_basic():
     """Test basic virtual split functionality."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
     total_examples = len(ids)
 
@@ -634,7 +634,7 @@ def test_virtual_split_basic():
 def test_virtual_split_percentage_string():
     """Test virtual split with percentage strings."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
     total_examples = len(ids)
 
@@ -653,7 +653,7 @@ def test_virtual_split_percentage_string():
 def test_virtual_split_absolute_indices():
     """Test virtual split with absolute indices."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
 
     # Absolute indices
@@ -670,7 +670,7 @@ def test_virtual_split_absolute_indices():
 def test_virtual_split_with_sharding():
     """Test virtual split combined with sharding."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
 
     # First 80% for training, split across 2 shards
@@ -694,7 +694,7 @@ def test_virtual_split_with_sharding():
 def test_virtual_split_checkpoint():
     """Test checkpoint compatibility with virtual splits."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
 
     # Create virtual split (first 80%)
@@ -713,7 +713,7 @@ def test_virtual_split_checkpoint():
 
     # Create fresh dataloader to get expected batch
     ids_fresh = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
     train_fresh = ids_fresh.slice(None, 0.8)
     dataloader_fresh = StatefulDataLoader(train_fresh, batch_size=4, num_workers=0)
@@ -726,7 +726,7 @@ def test_virtual_split_checkpoint():
 
     # Restore and verify
     ids_restored = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
     train_restored = ids_restored.slice(None, 0.8)
     dataloader_restored = StatefulDataLoader(
@@ -749,7 +749,7 @@ def test_virtual_split_checkpoint():
 def test_three_way_split():
     """Test creating train/val/test splits."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
     total = len(ids)
 
@@ -835,7 +835,7 @@ def test_split_notation_no_reindex():
     with tempfile.TemporaryDirectory() as tmpdir:
         # Load with base split first (will create index)
         ids1 = fast_load_iterable_dataset(
-            "wikitext", name="wikitext-2-raw-v1", split="train", index_dir=tmpdir
+            "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train", index_dir=tmpdir
         )
 
         # Count index files created
@@ -844,7 +844,7 @@ def test_split_notation_no_reindex():
 
         # Load with sliced split (should reuse same index)
         ids2 = fast_load_iterable_dataset(
-            "wikitext", name="wikitext-2-raw-v1", split="train[100:]", index_dir=tmpdir
+            "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[100:]", index_dir=tmpdir
         )
 
         # Verify no new index files created
@@ -867,10 +867,10 @@ def test_split_notation_slice_applied():
     """Test that split notation correctly applies the slice."""
     # Load with split notation
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
     ids_sliced = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[100:200]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[100:200]"
     )
 
     # Verify length
@@ -882,7 +882,7 @@ def test_split_notation_slice_applied():
 
     # Test with percentage notation
     ids_pct = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[10%:20%]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[10%:20%]"
     )
     total = len(ids)
     expected_len = int(total * 0.2) - int(total * 0.1)
@@ -896,7 +896,7 @@ def test_split_notation_with_operations():
     """Test that split notation works with shuffle, shard, and other operations."""
     # Load with split notation
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[100:]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[100:]"
     )
 
     # Apply shuffle
@@ -919,7 +919,7 @@ def test_split_notation_checkpoint():
     """Test that checkpointing works with split notation."""
     # Load with split notation
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[100:]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[100:]"
     )
 
     # Create dataloader
@@ -936,7 +936,7 @@ def test_split_notation_checkpoint():
 
     # Create fresh dataloader with same split notation
     ids_restored = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[100:]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[100:]"
     )
     dataloader_restored = StatefulDataLoader(ids_restored, batch_size=4, num_workers=0)
 
@@ -954,7 +954,7 @@ def test_split_notation_checkpoint():
 def test_column_names():
     """Test column_names property."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
 
     # Should have column_names attribute
@@ -975,7 +975,7 @@ def test_column_names():
 def test_features():
     """Test features property."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
 
     # Should have features attribute
@@ -995,7 +995,7 @@ def test_features():
 def test_n_shards():
     """Test n_shards property."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
 
     # Should have n_shards attribute
@@ -1017,7 +1017,7 @@ def test_n_shards():
 def test_metadata_with_operations():
     """Test that metadata properties work with shuffle, shard, and slice."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
 
     original_columns = ids.column_names
@@ -1055,7 +1055,7 @@ def test_metadata_with_operations():
 def test_map_remove_columns():
     """Test using column_names with map(remove_columns=...)."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
 
     # Verify column_names is accessible (common pattern in training)
@@ -1085,7 +1085,7 @@ def test_map_remove_columns():
 def test_native_map_basic():
     """Test native map implementation (non-HF)."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
 
     # Apply map transformation
@@ -1107,7 +1107,7 @@ def test_native_map_basic():
 def test_native_map_remove_columns():
     """Test native map with remove_columns."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
 
     # Map with remove_columns
@@ -1129,7 +1129,7 @@ def test_native_map_remove_columns():
 def test_native_map_filtering():
     """Test native map with filtering (None returns)."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
 
     # Filter out empty lines
@@ -1157,7 +1157,7 @@ def test_native_map_filtering():
 def test_native_map_with_checkpoint():
     """Test that native map preserves checkpoint state."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
 
     # Apply map
@@ -1179,7 +1179,7 @@ def test_native_map_with_checkpoint():
 
     # Create fresh dataloader with SAME map
     ids_fresh = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
     ids_fresh_mapped = ids_fresh.map(add_prefix)
     dataloader_fresh = StatefulDataLoader(ids_fresh_mapped, batch_size=4, num_workers=0)
@@ -1193,7 +1193,7 @@ def test_native_map_with_checkpoint():
 
     # Create restored dataloader
     ids_restored = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
     ids_restored_mapped = ids_restored.map(add_prefix)
     dataloader_restored = StatefulDataLoader(
@@ -1220,7 +1220,7 @@ def test_native_map_with_checkpoint():
 def test_native_map_with_operations():
     """Test native map works with shuffle, shard, and slice."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
 
     # Apply map
@@ -1247,7 +1247,7 @@ def test_native_map_with_operations():
 def test_batched_map_basic():
     """Test batched map with simple transformation."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:20]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:20]"
     )
 
     # Simple batched function that adds length field
@@ -1272,7 +1272,7 @@ def test_batched_map_basic():
 def test_batched_map_n_to_m():
     """Test batched map with N->M mapping (filtering/duplication)."""
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:20]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:20]"
     )
 
     # Function that filters out empty texts and duplicates non-empty ones
@@ -1304,7 +1304,7 @@ def test_batched_map_with_block_tokenize():
     from forgather.ml.datasets.block_tokenizer import block_tokenize_fn
 
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:30]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:30]"
     )
 
     tokenizer = AutoTokenizer.from_pretrained("gpt2")
@@ -1344,10 +1344,10 @@ def test_batched_map_with_block_tokenize():
 def test_interleave_basic():
     """Test basic round-robin interleaving."""
     ds1 = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:100]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:100]"
     )
     ds2 = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[100:200]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[100:200]"
     )
 
     # Interleave round-robin
@@ -1372,10 +1372,10 @@ def test_interleave_basic():
 def test_interleave_with_probabilities():
     """Test probabilistic sampling with interleaving."""
     ds1 = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:100]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:100]"
     )
     ds2 = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[100:200]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[100:200]"
     )
 
     # Interleave with probabilities (70% ds1, 30% ds2)
@@ -1398,10 +1398,10 @@ def test_interleave_stopping_strategies():
     """Test different stopping strategies."""
     # First exhausted (stops when first dataset runs out)
     ds1 = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:50]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:50]"
     )
     ds2 = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[100:200]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[100:200]"
     )
     combined_first = interleave_datasets(
         [ds1, ds2], stopping_strategy="first_exhausted"
@@ -1411,10 +1411,10 @@ def test_interleave_stopping_strategies():
 
     # All exhausted (continues until all exhausted) - recreate datasets
     ds1 = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:50]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:50]"
     )
     ds2 = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[100:200]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[100:200]"
     )
     combined_all = interleave_datasets([ds1, ds2], stopping_strategy="all_exhausted")
     count_all = sum(1 for _ in combined_all)
@@ -1427,10 +1427,10 @@ def test_interleave_stopping_strategies():
 def test_interleave_checkpoint():
     """Test that interleaved dataset preserves checkpoint state."""
     ds1 = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:100]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:100]"
     )
     ds2 = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[100:200]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[100:200]"
     )
 
     # Create interleaved dataset
@@ -1449,10 +1449,10 @@ def test_interleave_checkpoint():
 
     # Create fresh interleaved dataset
     ds1_fresh = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:100]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:100]"
     )
     ds2_fresh = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[100:200]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[100:200]"
     )
     combined_fresh = interleave_datasets([ds1_fresh, ds2_fresh], seed=42)
     dataloader_fresh = StatefulDataLoader(combined_fresh, batch_size=4, num_workers=0)
@@ -1466,10 +1466,10 @@ def test_interleave_checkpoint():
 
     # Restore from checkpoint
     ds1_restored = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:100]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:100]"
     )
     ds2_restored = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[100:200]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[100:200]"
     )
     combined_restored = interleave_datasets([ds1_restored, ds2_restored], seed=42)
     dataloader_restored = StatefulDataLoader(
@@ -1490,10 +1490,10 @@ def test_interleave_checkpoint():
 def test_interleave_metadata():
     """Test that interleaved dataset has correct metadata."""
     ds1 = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:100]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:100]"
     )
     ds2 = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:100]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:100]"
     )
 
     combined = interleave_datasets([ds1, ds2])
@@ -1513,10 +1513,10 @@ def test_interleave_metadata():
 def test_interleave_with_map():
     """Test interleaving datasets that have map applied."""
     ds1 = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:50]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:50]"
     )
     ds2 = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[100:150]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[100:150]"
     )
 
     # Apply different maps to each dataset
@@ -1553,10 +1553,10 @@ def test_interleave_dynamic_probabilities():
 
     # Create datasets of different lengths
     ds1 = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:30]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:30]"
     )
     ds2 = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[100:200]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[100:200]"
     )
 
     # Use dynamic balancing function
@@ -1594,10 +1594,10 @@ def test_interleave_custom_probability_function():
             return [0.9, 0.1]  # 90% ds0, 10% ds1
 
     ds1 = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:100]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:100]"
     )
     ds2 = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[100:200]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[100:200]"
     )
 
     combined = interleave_datasets(
@@ -1621,10 +1621,10 @@ def test_balance_remaining_examples_function():
 
     # Create mock datasets with known lengths
     ds1 = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:50]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:50]"
     )  # 50 examples
     ds2 = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[100:200]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[100:200]"
     )  # 100 examples
 
     # Simulate partway through iteration
@@ -1657,7 +1657,7 @@ def test_balance_remaining_examples_function():
 def test_length_estimate_static_mode():
     """Test that static mode never changes length."""
     ds = fast_load_iterable_dataset(
-        "wikitext",
+        "Salesforce/wikitext",
         name="wikitext-2-raw-v1",
         split="train[:100]",
         length_estimate="static",
@@ -1678,7 +1678,7 @@ def test_length_estimate_static_mode():
 def test_length_estimate_dynamic_mode():
     """Test that dynamic mode updates length estimate."""
     ds = fast_load_iterable_dataset(
-        "wikitext",
+        "Salesforce/wikitext",
         name="wikitext-2-raw-v1",
         split="train[:100]",
         length_estimate="dynamic",
@@ -1706,7 +1706,7 @@ def test_length_estimate_dynamic_mode():
 def test_length_stats_method():
     """Test get_length_stats() introspection method."""
     ds = fast_load_iterable_dataset(
-        "wikitext",
+        "Salesforce/wikitext",
         name="wikitext-2-raw-v1",
         split="train[:50]",
         length_estimate="dynamic",
@@ -1732,7 +1732,7 @@ def test_length_stats_method():
 def test_length_estimate_preserved_in_checkpoint():
     """Test that length stats survive checkpoint save/restore."""
     ds = fast_load_iterable_dataset(
-        "wikitext",
+        "Salesforce/wikitext",
         name="wikitext-2-raw-v1",
         split="train[:100]",
         length_estimate="dynamic",
@@ -1755,7 +1755,7 @@ def test_length_estimate_preserved_in_checkpoint():
 
     # Create new dataset and restore
     ds_new = fast_load_iterable_dataset(
-        "wikitext",
+        "Salesforce/wikitext",
         name="wikitext-2-raw-v1",
         split="train[:100]",
         length_estimate="dynamic",
@@ -1775,7 +1775,7 @@ def test_length_estimate_preserved_in_checkpoint():
 def test_shuffle_invalidates_exact_length():
     """Test that shuffle invalidates cached exact length."""
     ds = fast_load_iterable_dataset(
-        "wikitext",
+        "Salesforce/wikitext",
         name="wikitext-2-raw-v1",
         split="train[:50]",
         length_estimate="dynamic",
@@ -1802,7 +1802,7 @@ def test_shuffle_invalidates_exact_length():
 def test_set_length_estimate_mode():
     """Test changing length estimation mode."""
     ds = fast_load_iterable_dataset(
-        "wikitext",
+        "Salesforce/wikitext",
         name="wikitext-2-raw-v1",
         split="train[:50]",
         length_estimate="dynamic",
@@ -1834,13 +1834,13 @@ def test_length_estimate_with_interleaved_and_batched_map():
 
     # Create two datasets
     ds1 = fast_load_iterable_dataset(
-        "wikitext",
+        "Salesforce/wikitext",
         name="wikitext-2-raw-v1",
         split="train[:50]",
         length_estimate="dynamic",
     )
     ds2 = fast_load_iterable_dataset(
-        "wikitext",
+        "Salesforce/wikitext",
         name="wikitext-2-raw-v1",
         split="train[50:100]",
         length_estimate="dynamic",
@@ -1940,7 +1940,7 @@ def test_batched_map_split_smaller_than_batch_size():
     """
     # Load small split (50 examples)
     ds = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:50]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:50]"
     )
 
     # Apply batched map with batch_size larger than split (1000 > 50)
@@ -1970,7 +1970,7 @@ def test_batched_map_virtual_split_smaller_than_batch_size():
     Regression test: virtual split boundary should flush pending batch.
     """
     # Load dataset and create 500-example virtual split
-    ds = fast_load_iterable_dataset("wikitext", name="wikitext-2-raw-v1", split="train")
+    ds = fast_load_iterable_dataset("Salesforce/wikitext", name="wikitext-2-raw-v1", split="train")
     ds_split = ds.slice(0, 500)  # 500 examples
 
     # Apply batched map with batch_size=1000 (larger than split)
@@ -1999,7 +1999,7 @@ def test_batched_map_example_sharding_smaller_than_batch_size():
     """
     # Load dataset and create small shard
     ds = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:1000]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:1000]"
     )
 
     # Shard into 10 shards (each ~100 examples)
@@ -2034,7 +2034,7 @@ def test_batched_map_drop_last_with_small_split():
     When split < batch_size and drop_last=True, should yield nothing.
     """
     ds = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:50]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:50]"
     )
 
     def process(batch):
@@ -2060,7 +2060,7 @@ def test_batched_map_split_notation_smaller_than_batch_size():
     """
     # Load with split notation (500 examples)
     ds = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:500]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:500]"
     )
 
     # Apply batched map with default batch_size (1000 > 500)
@@ -2096,7 +2096,7 @@ def test_batched_map_partial_batches_at_boundaries():
     """
     # Test 1: Normal end of iteration
     ds1 = fast_load_iterable_dataset(
-        "wikitext",
+        "Salesforce/wikitext",
         name="wikitext-2-raw-v1",
         split="train[:47]",  # Not divisible by batch_size
     )
@@ -2106,7 +2106,7 @@ def test_batched_map_partial_batches_at_boundaries():
 
     # Test 2: Virtual split boundary
     ds2 = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
     ds2_split = ds2.slice(100, 147)  # 47 examples
     ds2_mapped = ds2_split.map(lambda b: b, batched=True, batch_size=10)
@@ -2115,7 +2115,7 @@ def test_batched_map_partial_batches_at_boundaries():
 
     # Test 3: Example-level shard boundary
     ds3 = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:500]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:500]"
     )
     ds3_shard = ds3.shard(num_shards=10, index=0)  # ~50 examples
     ds3_mapped = ds3_shard.map(lambda b: b, batched=True, batch_size=100)
@@ -2142,7 +2142,7 @@ def test_slice_then_shard_no_overlap():
     """
     # Load dataset with sufficient examples for clear testing
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
 
     # Get total size and create reasonable train/val split
@@ -2228,7 +2228,7 @@ def test_slice_composition():
     """
     # Load dataset
     ids = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train"
     )
 
     total = len(ids)
@@ -2334,7 +2334,7 @@ def test_set_epoch_basic():
     """
     # Load small dataset
     ds = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:100]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:100]"
     )
     ds_shuffled = ds.shuffle(seed=42, buffer_size=10)
 
@@ -2369,12 +2369,12 @@ def test_set_epoch_reproducibility():
     """
     # Create two independent dataset instances
     ds1 = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:100]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:100]"
     )
     ds1_shuffled = ds1.shuffle(seed=42, buffer_size=10)
 
     ds2 = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:100]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:100]"
     )
     ds2_shuffled = ds2.shuffle(seed=42, buffer_size=10)
 
@@ -2400,7 +2400,7 @@ def test_set_epoch_without_shuffle():
     """
     # Load dataset without shuffling
     ds = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:50]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:50]"
     )
 
     # Set epoch (should be no-op)
@@ -2432,7 +2432,7 @@ def test_set_epoch_checkpoint():
     """
     # Create dataset and set to epoch 3
     ds = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:100]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:100]"
     )
     ds_shuffled = ds.shuffle(seed=42, buffer_size=10)
     ds_shuffled.set_epoch(3)
@@ -2448,7 +2448,7 @@ def test_set_epoch_checkpoint():
 
     # Create new dataset and restore
     ds_new = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:100]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:100]"
     )
     ds_new_shuffled = ds_new.shuffle(seed=42, buffer_size=10)
     ds_new_shuffled.load_state_dict(state_before_iter)
@@ -2485,7 +2485,7 @@ def test_set_epoch_multi_epoch():
     Verifies that epochs 0, 1, 2 all produce distinct shuffle orders.
     """
     ds = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:100]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:100]"
     )
     ds_shuffled = ds.shuffle(seed=42, buffer_size=10)
 
@@ -2510,7 +2510,7 @@ def test_set_epoch_propagation():
     Verifies that dataset transformations preserve epoch state.
     """
     ds = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:100]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:100]"
     )
     ds_shuffled = ds.shuffle(seed=42, buffer_size=10)
     ds_shuffled.set_epoch(5)
@@ -2543,7 +2543,7 @@ def test_set_epoch_backward_compatibility():
     """
     # Create dataset
     ds = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:100]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:100]"
     )
     ds_shuffled = ds.shuffle(seed=42, buffer_size=10)
 
@@ -2554,7 +2554,7 @@ def test_set_epoch_backward_compatibility():
 
     # Create new dataset and restore
     ds_new = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:100]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:100]"
     )
     ds_new_shuffled = ds_new.shuffle(seed=42, buffer_size=10)
     ds_new_shuffled.load_state_dict(state)
@@ -2576,7 +2576,7 @@ def test_set_epoch_effective_seed():
     3. Buffer shuffle uses effective seed
     """
     ds = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:100]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:100]"
     )
     ds_shuffled = ds.shuffle(seed=100, buffer_size=10)
 
@@ -2601,7 +2601,7 @@ def test_set_epoch_with_shard():
     Verifies that epoch changes produce different data in each shard.
     """
     ds = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:100]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:100]"
     )
     ds_shuffled = ds.shuffle(seed=42, buffer_size=10)
 
@@ -2643,7 +2643,7 @@ def test_set_epoch_without_explicit_shuffle():
     """
     # Load dataset WITHOUT calling shuffle()
     ds = fast_load_iterable_dataset(
-        "wikitext", name="wikitext-2-raw-v1", split="train[:100]"
+        "Salesforce/wikitext", name="wikitext-2-raw-v1", split="train[:100]"
     )
 
     # Enable shuffle buffer (simulates environment where buffer is used)
@@ -2696,7 +2696,7 @@ def test_length_not_cached_during_partial_iteration():
     """
     # Load dataset with dynamic length estimation
     ds = fast_load_iterable_dataset(
-        "wikitext",
+        "Salesforce/wikitext",
         name="wikitext-2-raw-v1",
         split="train",
         length_estimate="dynamic",

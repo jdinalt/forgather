@@ -64,8 +64,37 @@ def parse_global_args(args=None):
     return global_args, remaining_args
 
 
+# Global options that take a value (the following token is the value, not the
+# subcommand). Mirrors parse_global_args.
+_GLOBAL_VALUE_FLAGS = ("-p", "--project-dir", "-t", "--config-template")
+
+
+def _subcommand_token_index(tokens):
+    """Index of the subcommand token (the first positional), skipping leading
+    global options.
+
+    Used to gate the per-command arg carve-outs so a *positional argument* that
+    happens to equal a command name — e.g. the word "server" inside a
+    ``forgather docs search …`` query — does not trigger another command's
+    arg-rewriting. Returns ``None`` if there is no positional token.
+    """
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok.startswith("--") and "=" in tok:
+            i += 1  # --opt=value is a single token
+        elif tok in _GLOBAL_VALUE_FLAGS:
+            i += 2  # value-taking global flag consumes the next token
+        elif tok.startswith("-"):
+            i += 1  # boolean / unknown global flag
+        else:
+            return i
+    return None
+
+
 def get_subcommand_registry():
     """Registry of all available subcommands and their argument parsers."""
+    from .agent_args import create_agent_parser
     from .checkpoint_args import create_checkpoint_parser
     from .cluster_args import create_cluster_parser
     from .commands_args import (
@@ -80,10 +109,10 @@ def get_subcommand_registry():
         create_tb_parser,
         create_tlist_parser,
     )
-    from .control_args import create_control_parser
     from .dataset_args import create_dataset_parser
     from .dataset_server_args import create_dataset_server_parser
     from .diloco_args import create_diloco_parser
+    from .docs_args import create_docs_parser, create_search_parser
     from .eval_args import create_eval_parser
     from .gpu_args import create_gpu_parser
     from .job_args import create_job_parser
@@ -93,6 +122,7 @@ def get_subcommand_registry():
     from .plot_args import create_plot_parser
     from .project_args import create_project_parser
     from .sched_args import create_sched_parser
+    from .submit_args import create_submit_parser
     from .tls_args import create_tls_parser
     from .train_args import create_train_parser
     from .trefs_args import create_trefs_parser
@@ -118,10 +148,10 @@ def get_subcommand_registry():
         "code": create_code_parser,
         "construct": create_construct_parser,
         "train": create_train_parser,
+        "submit": create_submit_parser,
         "dataset": create_dataset_parser,
         "dataset-server": create_dataset_server_parser,
         "ws": create_ws_parser,
-        "control": create_control_parser,
         "model": create_model_parser,
         "project": create_project_parser,
         "inf": create_inf_parser,
@@ -139,8 +169,51 @@ def get_subcommand_registry():
         "gpu": create_gpu_parser,
         "cluster": create_cluster_parser,
         "mkdocs": create_mkdocs_parser,
+        "docs": create_docs_parser,
+        "search": create_search_parser,  # alias for `docs search`
         "tls": create_tls_parser,
+        "agent": create_agent_parser,
     }
+
+
+def _summarize_description(description, max_len=62):
+    """Reduce a parser ``description`` to a single-line summary.
+
+    Several subcommands stuff full usage, subcommand lists, or workflow
+    examples into their ``description=`` so it shows under their own
+    ``--help``. The top-level listing only wants one line each, so take the
+    first non-empty line and length-cap it. Each subcommand's own
+    ``--help`` still renders the full text.
+    """
+    if not description:
+        return ""
+    first_line = next(
+        (line.strip() for line in description.splitlines() if line.strip()), ""
+    )
+    if len(first_line) > max_len:
+        first_line = first_line[: max_len - 1].rstrip() + "…"
+    return first_line
+
+
+def iter_command_summaries():
+    """Yield ``(name, one-line summary)`` for every subcommand, sorted by name.
+
+    Shared by the top-level ``--help`` and the interactive ``commands`` listing.
+    Uses a ``no_dyn=True`` dummy so building each parser doesn't load a project
+    config (and stays fast / quiet).
+    """
+    registry = get_subcommand_registry()
+    dummy_global_args = argparse.Namespace(
+        project_dir=".", config_template=None, no_dyn=True
+    )
+    for cmd_name in sorted(registry.keys()):
+        try:
+            summary = _summarize_description(
+                registry[cmd_name](dummy_global_args).description
+            )
+        except Exception:
+            summary = "[Error loading description]"
+        yield cmd_name, summary
 
 
 def show_main_help():
@@ -160,17 +233,8 @@ def show_main_help():
     print("  --help                   Show this help message")
     print()
     print("Available subcommands:")
-    registry = get_subcommand_registry()
-    for cmd_name in sorted(registry.keys()):
-        # Create a dummy global_args for the registry call
-        dummy_global_args = argparse.Namespace(
-            project_dir=".", config_template=None, no_dyn=True
-        )
-        try:
-            parser = registry[cmd_name](dummy_global_args)
-            print(f"  {cmd_name:<12} {parser.description}")
-        except:
-            print(f"  {cmd_name:<12} [Error loading description]")
+    for cmd_name, summary in iter_command_summaries():
+        print(f"  {cmd_name:<14} {summary}")
     print()
     print("Use 'forgather <subcommand> --help' for help on a specific subcommand.")
 
@@ -192,9 +256,18 @@ def parse_args(args=None):
     dataset_server_original_args = None  # Save original args for dataset-server
     removed_flags = []
 
+    # The subcommand is the first positional token (after any leading global
+    # options). Gate EVERY per-command carve-out below on it, so a positional
+    # argument that happens to equal a command name — e.g. the word
+    # "server"/"convert"/"finalize" inside a `docs search …` query — never
+    # triggers another command's arg-rewriting. (It also means exactly one
+    # carve-out can fire per invocation, instead of any whose name appears.)
+    _sub_idx = _subcommand_token_index(args_list)
+    _sub = args_list[_sub_idx] if _sub_idx is not None else None
+
     # Handle 'inf' command with --interactive/-i
-    if "inf" in args_list:
-        inf_idx = args_list.index("inf")
+    if _sub == "inf":
+        inf_idx = _sub_idx
         remaining_after_inf = args_list[inf_idx + 1 :]
         if "--interactive" in remaining_after_inf or "-i" in remaining_after_inf:
             inf_interactive_workaround = True
@@ -216,8 +289,8 @@ def parse_args(args=None):
 
     # Handle 'convert' command with -t
     # Save original args for convert, then remove -t to prevent global parser from consuming it
-    if "convert" in args_list:
-        convert_idx = args_list.index("convert")
+    if _sub == "convert":
+        convert_idx = _sub_idx
         remaining_after_convert = args_list[convert_idx + 1 :]
         # Save the original args after 'convert' for later use
         convert_original_args = remaining_after_convert.copy()
@@ -239,29 +312,20 @@ def parse_args(args=None):
     # Handle 'server' command — forwards everything; `-p` means --port to the
     # server, not the global --project-dir. Strip anything after `server` from
     # what the global parser sees and preserve the original tokens verbatim.
-    # Only match the top-level `server` subcommand, not the `server` token
-    # inside `inf server ...`.
-    if "server" in args_list:
-        srv_idx = args_list.index("server")
-        # The carve-out is only for the top-level ``forgather server``
-        # subcommand. Other parents that *contain* a ``server`` sub-
-        # subcommand (``inf server``, ``cluster server``) must NOT be
-        # rewritten — their positional args after ``server`` are real
-        # args for the inner subparser, not REMAINDER passthrough.
-        _server_parents = ("inf", "cluster")
-        if srv_idx > 0 and args_list[srv_idx - 1] in _server_parents:
-            pass  # leave args_list alone — the inner subparser handles them
-        else:
-            server_original_args = args_list[srv_idx + 1 :]
-            args_list = args_list[: srv_idx + 1]
+    # Applies only when `server` is the actual subcommand — never when the word
+    # "server" appears as a positional (e.g. inside a `docs search …` query, or
+    # as `inf server` / `cluster server`, where the parent owns the subtree).
+    if _sub == "server":
+        server_original_args = args_list[_sub_idx + 1 :]
+        args_list = args_list[: _sub_idx + 1]
 
     # 'dataset-server start' uses REMAINDER passthrough so the
     # underlying script's --port (-p) doesn't conflict with the global
     # -p / --project-dir; --help and other server flags should also
     # reach the script verbatim. The diagnostic actions (status, list,
     # cache, local) are parsed normally — they have no flag conflicts.
-    if "dataset-server" in args_list:
-        ds_idx = args_list.index("dataset-server")
+    if _sub == "dataset-server":
+        ds_idx = _sub_idx
         after_ds = args_list[ds_idx + 1 :]
         if after_ds and after_ds[0] == "start":
             # Capture everything after 'start' as the remainder; keep
@@ -272,8 +336,8 @@ def parse_args(args=None):
 
     # Handle 'finalize' command with -t (same conflict as convert; -t is the
     # finalize chat-template-path flag)
-    if "finalize" in args_list:
-        fin_idx = args_list.index("finalize")
+    if _sub == "finalize":
+        fin_idx = _sub_idx
         remaining_after_fin = args_list[fin_idx + 1 :]
         finalize_original_args = remaining_after_fin.copy()
         if "-t" in remaining_after_fin:
@@ -333,6 +397,17 @@ def parse_args(args=None):
 
     # Check if subcommand exists
     if subcommand not in registry:
+        if subcommand == "control":
+            # 'control' was the local, server-less trainer-control CLI. It's
+            # removed now that the forgather server is the default control
+            # plane: server-managed jobs are controlled via 'forgather job'.
+            print(
+                "Error: 'forgather control' was removed. Use 'forgather job "
+                "<save|stop|save-stop|abort|status|tail|logs>' against the "
+                "forgather server instead (start one with 'forgather server').",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         print(f"Error: Unknown subcommand '{subcommand}'")
         print()
         show_main_help()
@@ -352,7 +427,7 @@ def parse_args(args=None):
             and subcommand_args
             and subcommand_args[0] == "start"
         )
-        if subcommand in ["convert", "finalize", "server"] or ds_is_start:
+        if subcommand in ["convert", "finalize", "server", "update"]:
             sub_args = argparse.Namespace()
             if subcommand == "convert":
                 sub_args.remainder = (
@@ -372,16 +447,24 @@ def parse_args(args=None):
                     if server_original_args is not None
                     else subcommand_args
                 )
-            elif ds_is_start:
-                sub_args.ds_subcommand = "start"
-                sub_args.remainder = (
-                    dataset_server_original_args
-                    if dataset_server_original_args is not None
-                    else subcommand_args[1:]
-                )
-            else:
+            else:  # update — forwards everything (incl. --help) to update.py
                 sub_args.remainder = subcommand_args
             sub_args.dummy = ""
+        elif ds_is_start:
+            # 'dataset-server start' flags were carved out of the global parse
+            # so the server's -p/-H don't collide with global -p/--project-dir.
+            # Parse them through the dataset-server subparser now; parse_known
+            # keeps any extra server flags (e.g. TLS) for the --local-only
+            # foreground path to forward verbatim.
+            start_tokens = (
+                dataset_server_original_args
+                if dataset_server_original_args is not None
+                else subcommand_args[1:]
+            )
+            sub_args, ds_extra = subcommand_parser.parse_known_args(
+                ["start"] + start_tokens
+            )
+            sub_args.extra = ds_extra
         else:
             sub_args = subcommand_parser.parse_args(subcommand_args)
     except SystemExit:
@@ -458,6 +541,12 @@ def main():
                 from .train import train_cmd
 
                 train_cmd(args)
+            case "submit":
+                from .submit import submit_cmd
+
+                rc = submit_cmd(args)
+                if rc:
+                    sys.exit(rc)
             case "dataset":
                 from .dataset import dataset_cmd
 
@@ -477,10 +566,6 @@ def main():
                 from .project import project_cmd
 
                 project_cmd(args)
-            case "control":
-                from .control import control_cmd
-
-                control_cmd(args)
             case "model":
                 from .model import model_cmd
 
@@ -516,7 +601,10 @@ def main():
             case "diloco":
                 from .diloco import diloco_cmd
 
-                diloco_cmd(args)
+                # Propagate the subcommand's exit code so the new
+                # read/diagnostic verbs (status / servers / logs) are
+                # scriptable (non-zero on error).
+                sys.exit(diloco_cmd(args) or 0)
             case "eval":
                 from .eval import eval_cmd
 
@@ -529,6 +617,10 @@ def main():
                 from .job import job_cmd
 
                 job_cmd(args)
+            case "agent":
+                from .agent import agent_cmd
+
+                sys.exit(agent_cmd(args) or 0)
             case "gpu":
                 from .gpu import gpu_cmd
 
@@ -543,6 +635,20 @@ def main():
                 from .mkdocs import mkdocs_cmd
 
                 mkdocs_cmd(args)
+            case "docs":
+                from .docs import docs_cmd
+
+                rc = docs_cmd(args)
+                if rc:
+                    sys.exit(rc)
+            case "search":
+                # Top-level alias for `forgather docs search` (the parser sets
+                # docs_action="search" so the namespace dispatches correctly).
+                from .docs import docs_cmd
+
+                rc = docs_cmd(args)
+                if rc:
+                    sys.exit(rc)
             case "tls":
                 from .tls import tls_cmd
 

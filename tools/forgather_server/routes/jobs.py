@@ -27,7 +27,9 @@ from pydantic import BaseModel
 
 from forgather import trainer_control
 
-from .. import _gc, job_records, scheduler
+from .. import _gc
+from .. import auth as auth_mod
+from .. import job_records, scheduler
 
 log = logging.getLogger("forgather_server.jobs")
 
@@ -117,10 +119,26 @@ def _pid_alive(pid: Optional[int]) -> bool:
     ``os.kill(pid, 0)``); operators who hit the no-psutil path saw
     inconsistent live-ness reporting between the Jobs view and the
     scheduler's reap loop.
+
+    Note: this is *not* PID-reuse aware. Callers that have a known
+    process-start timestamp (e.g. an endpoint's ``started_at``) should
+    use :func:`_endpoint_is_live` so a recycled pid from a prior boot
+    doesn't masquerade as the original owner.
     """
     if pid is None:
         return False
     return scheduler._pid_is_alive(pid)
+
+
+def _endpoint_is_live(ep: trainer_control.JobInfo) -> bool:
+    """PID-reuse-aware liveness for an externally-discovered endpoint.
+
+    Thin wrapper over :func:`trainer_control.is_endpoint_pid_alive` —
+    see that function for the rationale. The wrapper exists so call
+    sites here read as "is the endpoint live" rather than two attribute
+    accesses on every line.
+    """
+    return trainer_control.is_endpoint_pid_alive(ep.pid, ep.started_at)
 
 
 def _record_to_model(
@@ -162,6 +180,12 @@ def _record_to_model(
         except Exception:
             pass
 
+    # In demo mode strip bearer tokens — both the dedicated field and
+    # any token-shaped key buried in job_params — so the webui can't
+    # display, and curl /api/jobs can't exfiltrate, credentials minted
+    # for spawned inference / dataset jobs.
+    auth_token_out = None if auth_mod.demo_mode_enabled() else r.auth_token
+    job_params_out = auth_mod.redact_sensitive_in_demo(job_params_out)
     return JobModel(
         id=r.queue_id,
         queue_id=r.queue_id,
@@ -187,7 +211,7 @@ def _record_to_model(
         alive=_pid_alive(r.pid) and r.status in ("starting", "running"),
         tty_log_path=r.tty_log_path,
         path_prefix=r.path_prefix,
-        auth_token=r.auth_token,
+        auth_token=auth_token_out,
         logs_dir=r.logs_dir,
         output_dir=r.output_dir,
         source="merged" if matched_endpoint else "record",
@@ -195,7 +219,7 @@ def _record_to_model(
 
 
 def _endpoint_to_model(ep: trainer_control.JobInfo) -> JobModel:
-    alive = _pid_alive(ep.pid)
+    alive = _endpoint_is_live(ep)
     return JobModel(
         id=ep.job_id,
         job_id=ep.job_id,
@@ -332,6 +356,22 @@ def job_control(job_id: str, action: str):
                 status_code=400,
                 detail=f"{action} is only supported on server-launched jobs",
             )
+        if getattr(rec, "externally_launched", False):
+            # The kill paths signal the job's process group. An externally
+            # launched trainer (e.g. a foreground ``forgather train``) runs in
+            # the operator's shell session, NOT a server-spawned group, so
+            # signalling its group would hit the operator's shell. Refuse and
+            # point at the graceful relay (which targets the trainer's own HTTP
+            # control endpoint).
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"{action} is not supported for externally-launched jobs "
+                    "(the server is not their session leader). Use action=abort "
+                    "or stop (graceful, via the trainer's control endpoint), or "
+                    "stop it where you started it."
+                ),
+            )
         if action == "force-kill":
             ok = scheduler.force_kill_record(rec.queue_id)
             msg = "force-killed (SIGKILL on process group)"
@@ -382,6 +422,54 @@ def _is_terminal(job_id: str) -> bool:
     return rec is not None and rec.status in job_records.TERMINAL_STATUSES
 
 
+@router.get("/jobs/{job_id}/tty-path")
+def tty_path(job_id: str):
+    """Just the on-disk path of the captured TTY (no contents).
+
+    Resolves via the same ``get_record`` path as the dump/stream endpoints,
+    so callers (e.g. ``forgather diloco logs --path``) get a path that's
+    consistent with what ``/tty`` would read — useful for pointing local
+    tooling (``tail -f``) at the file. 404s when the job isn't
+    server-launched or has no TTY yet.
+    """
+    return {"tty_log_path": _tty_path_for(job_id)}
+
+
+def read_tty_tail(
+    path: Optional[str], *, max_bytes: int, tail_lines: Optional[int] = None
+) -> str:
+    """Read at most ``max_bytes`` from the END of a TTY log file.
+
+    Seeks to the tail and drops the leading partial line for cleanliness
+    (a bare ``f.read()`` would OOM the server on a multi-hundred-MB training
+    log). If ``tail_lines`` is given, the result is further trimmed to its
+    last N lines. Returns ``""`` when ``path`` is falsy or the file is
+    missing. Shared by the HTTP ``tty_dump`` route and the agent's
+    ``read_job_output`` tool (which passes a tiny cap to protect the model's
+    context window).
+    """
+    if not path:
+        return ""
+    import os as _os
+
+    try:
+        with open(path, "rb") as f:
+            try:
+                size = _os.fstat(f.fileno()).st_size
+            except OSError:
+                size = 0
+            if size > max_bytes:
+                f.seek(size - max_bytes)
+                f.readline()  # drop the leading partial line
+            data = f.read()
+    except FileNotFoundError:
+        return ""
+    text = data.decode("utf-8", errors="replace")
+    if tail_lines is not None:
+        text = "\n".join(text.splitlines()[-tail_lines:])
+    return text
+
+
 @router.get("/jobs/{job_id}/tty", response_class=PlainTextResponse)
 def tty_dump(job_id: str):
     """Captured stdout/stderr (tail; no follow).
@@ -391,25 +479,14 @@ def tty_dump(job_id: str):
     a bare ``f.read()`` would OOM the server on each click.
     """
     path = _tty_path_for(job_id)
-    try:
-        import os as _os
+    import os as _os
 
-        with open(path, "rb") as f:
-            try:
-                size = _os.fstat(f.fileno()).st_size
-            except OSError:
-                size = 0
-            if size > TTY_DUMP_MAX_BYTES:
-                f.seek(size - TTY_DUMP_MAX_BYTES)
-                # Drop the leading partial line for cleanliness.
-                f.readline()
-            data = f.read()
-            return PlainTextResponse(
-                data.decode("utf-8", errors="replace"),
-                media_type="text/plain; charset=utf-8",
-            )
-    except FileNotFoundError:
+    if not _os.path.exists(path):
         raise HTTPException(status_code=404, detail=f"tty file missing: {path}")
+    return PlainTextResponse(
+        read_tty_tail(path, max_bytes=TTY_DUMP_MAX_BYTES),
+        media_type="text/plain; charset=utf-8",
+    )
 
 
 @router.websocket("/jobs/{job_id}/tty")
@@ -516,7 +593,7 @@ def remove_job(job_id: str):
     ep = _find_endpoint_by_id(job_id)
     if ep is None:
         raise HTTPException(status_code=404, detail=f"no record for {job_id}")
-    if _pid_alive(ep.pid):
+    if _endpoint_is_live(ep):
         raise HTTPException(
             status_code=409,
             detail=(

@@ -185,7 +185,7 @@ When using multi-GPU training without batch dispatching (i.e., `dispatch_batches
 
 ## The `shard_dataset` Parameter
 
-The `shard_dataset` parameter on `preprocess_dataset` controls how datasets are split for distributed training. It accepts two forms.
+The `shard_dataset` parameter on `preprocess_dataset` controls how datasets are partitioned for distributed training. It accepts three forms.
 
 ### Boolean Form
 
@@ -203,7 +203,7 @@ When `True`, the dataset is automatically sharded using the current distributed 
 
 When `False` or `None`, no sharding is performed.
 
-### Dictionary Form
+### Legacy Dictionary Form
 
 ```python
 train_dataset = dataset_project(
@@ -219,17 +219,51 @@ train_dataset = dataset_project(
 This gives explicit control over the number of shards and which shard the current process receives. This is useful for:
 - Testing a specific shard locally
 - Custom parallelism strategies where the shard count differs from world size
-- DiLoCo distributed training where workers are independent processes (not torch distributed ranks)
+- Manual sharding scenarios where you don't want to use the new `method:` form
+
+### New Method-Tagged Form
+
+```python
+# Conventional DDP shard (same as the bool/dict forms above, with explicit naming):
+shard_dataset = {"method": "conventional"}
+shard_dataset = {"method": "conventional", "num_shards": 4, "index": 1}
+
+# DiLoCo work-unit dispatch (cross-host coordination — train only, requires DILOCO_SERVER):
+shard_dataset = {"method": "work_units"}
+```
+
+The `method` field makes the partitioning strategy explicit. Two methods are accepted:
+
+- `"conventional"` — standard DDP/FSDP sharding via `WORLD_SIZE` / `RANK` (the default; equivalent to `True` or the legacy dict form). Each rank gets a disjoint slice of the dataset.
+- `"work_units"` — DiLoCo work-unit dispatch. All DDP ranks across all DiLoCo hosts compete for units in one shared queue keyed on `(dataset_id, shuffle_seed)`. Requires `DILOCO_SERVER` to be set; only valid for the train dataset. See [`docs/trainers/diloco.md`](../trainers/diloco.md) for full mechanics.
+
+### The `partition_purpose` Parameter
+
+`preprocess_dataset` accepts a `partition_purpose: "train" | "eval"` kwarg (defaults to `"train"`) that distinguishes the train dataset's strict DiLoCo rules from the eval/test datasets' replicated-across-hosts behavior. The base `load_dataset.yaml` template stamps it per-singleton: train splits get `"train"`, eval / test get `"eval"`. Snowflake dataset templates that define their own train/eval/test singletons should do the same.
+
+Validity matrix (enforced at preprocess time with a clear error message):
+
+| `partition_purpose='train'` | `DILOCO_SERVER` unset | set |
+|---|---|---|
+| `False` | OK | OK |
+| `True` / `conventional` | OK | **error** (asymmetric-DDP overlap) |
+| `work_units` | **error** | OK |
+
+| `partition_purpose='eval'` | `DILOCO_SERVER` unset | set |
+|---|---|---|
+| `False` | OK | OK |
+| `True` / `conventional` | OK | OK (within-host DDP shard) |
+| `work_units` | **error** | **error** (eval is replicated; no cross-host queue) |
 
 ### How Sharding Works Internally
 
 The implementation in `preprocess_dataset` (`src/forgather/ml/datasets/preprocess.py`):
 
-1. If `shard_dataset` is `True`, it resolves to `{"num_shards": WORLD_SIZE, "index": RANK}`.
-2. If `shard_dataset` is `False`, it becomes `None` (no sharding).
-3. For HuggingFace `Dataset` or `IterableDataset`, it uses `split_dataset_by_node` from the `datasets` library.
-4. For other dataset types (e.g., `SimpleArrowIterableDataset`), it calls the `.shard()` method.
-5. When sharding is enabled, `main_process_first()` is **not** used, because each rank processes its own independent shard. When sharding is disabled, `main_process_first()` ensures rank 0 preprocesses and caches the dataset before other ranks load the cache.
+1. `_resolve_partition_method(shard_dataset, has_diloco, partition_purpose)` normalizes the input into a `(method, kwargs)` pair and enforces the validity matrix.
+2. If `method == "conventional"`: for HuggingFace `Dataset` / `IterableDataset` it uses `split_dataset_by_node` from the `datasets` library; for `ComposableIterableDataset` (and other iterables with `.shard()`) it calls `dataset.shard(num_shards, index)`.
+3. If `method == "work_units"`: calls `maybe_enable_work_dispatch(dataset)` from `forgather.ml.datasets.work_unit_dispatch`, which wires the composable up to the DiLoCo server's work queue.
+4. If `method is None` (no partitioning): the dataset is processed as a single unit by every rank.
+5. When partitioning is enabled, `main_process_first()` is **not** used, because each rank processes its own independent slice. When partitioning is disabled, `main_process_first()` ensures rank 0 preprocesses and caches the dataset before other ranks load the cache.
 
 ### In YAML Configurations
 
@@ -300,6 +334,58 @@ forgather -p examples/datasets/roneneldan dataset \
     -T path/to/tokenizer \
     -H --histogram-samples 2000
 ```
+
+### Building the Raw Data First
+
+Materializing `train_dataset_split` is what triggers the actual **download and
+build** of the underlying dataset:
+
+```bash
+forgather -p examples/datasets/roneneldan dataset --target train_dataset_split
+```
+
+The first build downloads from the HuggingFace Hub and writes the Arrow cache.
+For a large, uncached dataset this can take a **long time** — let it finish
+before anything that reads the dataset (loading examples, generating a
+histogram, or asking a dataset server for its metadata). Subsequent loads use
+the cached files and are fast.
+
+The raw splits — `train_dataset_split`, `validation_dataset_split`,
+`test_dataset_split` — need no tokenizer. The tokenized splits —
+`train_dataset`, `eval_dataset`, `test_dataset` — require one (`-T`). Verify
+that every split your project defines materializes. If a source dataset only
+has a single `train` split, slice it into the others in the config (e.g.
+`validation_dataset_split: split: "train[0:1000]"`).
+
+### Discovering Splits, Counts, and Features
+
+When you are *defining* a dataset project you need to know the dataset's split
+names, how many examples each holds, and which feature holds the text (the
+`main_feature`). These are often not obvious from the dataset card. Build the
+raw data (above), then read the metadata from a running **dataset server**,
+which reports, per dataset:
+
+- the **splits** and the **number of examples** in each, and
+- the **feature/column names**.
+
+A dataset server can be a local instance or any instance in the cluster (see
+the dataset-server documentation for starting one). It reads this from the HF
+cache it shares, so a dataset you just built shows up there.
+
+> **In the webui agent.** The agent doesn't run the CLI — it submits jobs and
+> queries servers through tools. Equivalents:
+>
+> | CLI | Agent tool |
+> |---|---|
+> | `forgather ... dataset --target ...` | `run_dataset` (a scheduler job; watch with `list_jobs` / `read_job_output`) |
+> | splits / #examples / features | `dataset_info` (queries a dataset server; `list_dataset_servers` to pick one) |
+> | `forgather ls` | `list_projects` / `list_configs` |
+> | `forgather pp` | `render_config_pp` |
+> | `forgather graph` (validate) | `check_config` |
+>
+> `run_dataset` is gated on user approval and returns immediately; the build
+> runs in the background, so the agent reports progress by polling rather than
+> blocking.
 
 ## Example Dataset Projects
 

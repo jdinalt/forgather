@@ -27,6 +27,40 @@ export interface WorkspaceCluster {
   projects: ProjectInfo[];
 }
 
+export interface MetaField {
+  name: string;
+  label: string;
+  description: string;
+  placeholder: string;
+  default: string | null;
+  required: boolean;
+  /** Optional specialised picker kind. When non-empty the field input
+   *  gets a "Browse…" button that opens the matching popover (currently
+   *  the only supported kind is ``"local_dataset"``). */
+  picker: string;
+}
+
+export interface MetaTemplate {
+  id: string;
+  title: string;
+  /** Short one-liner shown in the picker tree; falls back to `description`
+   *  when blank, so older manifests that only set one field still render. */
+  summary: string;
+  /** Full text shown in the detail panel when the leaf is selected. */
+  description: string;
+  target_kind: "config" | "template";
+  fields: MetaField[];
+}
+
+export interface MetaCategory {
+  name: string;
+  title: string;
+  summary: string;
+  description: string;
+  templates: MetaTemplate[];
+  children: MetaCategory[];
+}
+
 export interface ConfigMeta {
   name: string | null;
   description: string | null;
@@ -319,6 +353,18 @@ export interface ClusterJobMember {
   error?: string | null;
 }
 
+/** DiLoCo composition resolved on the master at submit time. When
+ *  present, every per-rank training job in the bundle joins the
+ *  named param-server as one logical worker group (shared base
+ *  ``worker_id``; PP ranks register with ``_pp<rank>`` appended). */
+export interface ClusterJobDiLoCo {
+  server_addr: string;
+  /** The base worker_id shared across every rank. Auto-minted on the
+   *  master when the submitter doesn't supply one. */
+  worker_id: string;
+  heartbeat_interval?: number | null;
+}
+
 export interface ClusterJob {
   cluster_job_id: string;
   project_dir: string;
@@ -334,12 +380,27 @@ export interface ClusterJob {
    *  ``status`` only flips on cancel/done/failed promotions; this
    *  field is always recomputed at read time. */
   rolled_up_status?: string;
+  /** DiLoCo composition (resolved on the master). ``null`` for plain
+   *  multi-node bundles. */
+  diloco?: ClusterJobDiLoCo | null;
 }
 
 export interface ClusterJobMemberSpec {
   node_id: string;
   nproc_per_node: number;
   nccl_socket_ifname?: string | null;
+}
+
+/** DiLoCo composition for a multi-node submit (PR-A).
+ *
+ *  When present, the bundle's per-rank training jobs join one DiLoCo
+ *  worker group via a shared base ``worker_id``. The master resolves
+ *  ``worker_id`` (auto-mints when null) and the bearer token at submit
+ *  time and forwards both to every peer. */
+export interface ClusterJobSubmitDiLoCo {
+  server_addr: string;
+  worker_id?: string | null;
+  heartbeat_interval?: number | null;
 }
 
 export interface ClusterJobSubmitRequest {
@@ -354,6 +415,9 @@ export interface ClusterJobSubmitRequest {
   /** Same shape as ``EnqueueRequest.dataset_source``; resolved once on
    *  the master and merged into every peer's extra_env. */
   dataset_source?: DatasetSource | null;
+  /** Optional DiLoCo composition. When set, the bundle is one logical
+   *  DiLoCo worker group; see ``ClusterJobSubmitDiLoCo``. */
+  diloco?: ClusterJobSubmitDiLoCo | null;
 }
 
 export interface ClusterJobSubmitResponse {
@@ -427,6 +491,7 @@ export interface Job {
     | "eval"
     | "inference"
     | "dataset_server"
+    | "diloco_server"
     | "tensorboard"
     | "mkdocs"
     | "convert"
@@ -580,6 +645,7 @@ export interface EnqueueRequest {
     | "eval"
     | "inference"
     | "dataset_server"
+    | "diloco_server"
     | "tensorboard"
     | "mkdocs"
     | "convert"
@@ -637,6 +703,12 @@ export interface EvalResultData {
   world_size: number;
   eval_loss: number | null;
   perplexity: number | null;
+  bpb: number | null;
+  bpc: number | null;
+  tokens_per_byte: number | null;
+  total_bytes: number | null;
+  total_chars: number | null;
+  total_predicted_tokens: number | null;
   wall_time_s: number | null;
   timestamp: string | null;
 }
@@ -682,6 +754,15 @@ export interface IpynbCell {
   outputs: Record<string, unknown>[];
 }
 
+/** One formula's result from ``POST /api/math/render``: exactly one of
+ *  ``svg`` / ``error`` is set. */
+export interface MathRenderResult {
+  svg?: string | null;
+  error?: string | null;
+  /** The failure was caused by load (timeout, busy), not the formula. */
+  retryable?: boolean;
+}
+
 export interface DocsFile {
   path: string;
   kind: "markdown" | "ipynb";
@@ -689,6 +770,26 @@ export interface DocsFile {
   content: string | null;
   /** Set when ``kind === "ipynb"``. */
   cells: IpynbCell[] | null;
+}
+
+export interface DocsSearchHit {
+  /** Absolute source path, openable via docsFile / onNavigate. */
+  path: string;
+  /** Path relative to docs/ (display label). */
+  rel: string;
+  score: number;
+  excerpt: string;
+}
+
+export type DocsSearchMode = "keyword" | "vector" | "hybrid";
+
+export interface DocsSearchResult {
+  query: string;
+  /** Mode that actually ran (vector/hybrid fall back to keyword if no index). */
+  mode: DocsSearchMode;
+  /** Whether a prebuilt vector index exists (gates the UI toggle). */
+  vector_available: boolean;
+  hits: DocsSearchHit[];
 }
 
 /** Thrown by ``putTemplateSource`` when the on-disk mtime is newer
@@ -763,6 +864,15 @@ async function datasetServerProxyGet<T>(
   return r.json() as Promise<T>;
 }
 
+/** ``GET /api/cluster/dataset_routing`` — whether cluster ``auto``
+ *  dataset routing has anything to route to. ``has_servers`` is
+ *  ``false`` only when the cluster is confirmed to have no dataset
+ *  server configured; ``null`` means unknown. */
+export interface ClusterDatasetRouting {
+  has_servers: boolean | null;
+  detail: string;
+}
+
 /** Cluster-aggregated dataset_server entry. Tokens are stripped by
  *  the master before responding; this shape is safe for the browser. */
 export interface ClusterDatasetServer {
@@ -796,6 +906,39 @@ export interface ClusterDatasetServer {
   /** True when the URL's host is loopback. Cluster auto-routing
    *  skips these; the webui shows them with a "node-local" badge. */
   loopback?: boolean;
+}
+
+/** Master-aggregated inference-server entry, used by the cluster
+ *  picker in InferenceModelPanel.
+ *
+ *  Includes ``auth_token`` so the panel can attach the upstream
+ *  bearer via the ``X-Inference-Auth-Token`` header — the proxy on
+ *  non-master peers can't auto-discover off-host tokens, so the
+ *  picker carries it. This matches the per-job ``auth_token`` field
+ *  that already flows through ``/api/jobs`` for locally-spawned
+ *  servers.
+ *
+ *  Hardening this surface (server-side token attach via a non-master
+ *  pull loop, browser never sees tokens) is tracked as follow-up. */
+export interface ClusterInferenceServer {
+  server_id: string;
+  base_url: string;
+  auth_token: string;
+  label: string;
+  peer_node_id: string | null;
+  source_id?: string | null;
+  loopback?: boolean;
+  /** Configured OpenAI routing names this server hosts (one entry
+   *  per ``--model`` flag the inference server was launched with).
+   *  Empty list ⇒ the JobRecord didn't carry a usable hint; the
+   *  picker falls back to the URL as the label. */
+  models: string[];
+  healthy: boolean;
+  last_health_check: number;
+  last_health_error: string;
+  total_health_polls?: number;
+  health_failures?: number;
+  consecutive_health_failures?: number;
 }
 
 /** Aggregate counters across the inventory. */
@@ -870,6 +1013,27 @@ export interface AddDatasetServerRequest {
    *  to this URL. Operator-asserted for SSH-tunneled / out-of-band-
    *  secured upstreams. Defaults to true on the server side when
    *  omitted. */
+  verify_tls?: boolean;
+}
+
+/** Inference server registered as a user-added entry. Same shape as
+ *  the dataset-server variant; the two registries live in separate
+ *  files on disk and are surfaced by separate routes. */
+export interface InferenceServerUser {
+  id: string;
+  label: string;
+  base_url: string;
+  has_auth_token: boolean;
+  /** False = TLS chain + hostname validation off for outbound calls
+   *  to this URL. Operator-asserted for SSH-tunneled / out-of-band-
+   *  secured upstreams. Default true (secure-by-default). */
+  verify_tls?: boolean;
+}
+
+export interface AddInferenceServerRequest {
+  label?: string;
+  base_url: string;
+  auth_token?: string;
   verify_tls?: boolean;
 }
 
@@ -965,6 +1129,281 @@ export interface LoadRequest {
 /** ``GET /v1/datasets/{handle}/iter`` (wrapped by our proxy as JSON). */
 export interface IterResponse {
   rows: Array<Record<string, unknown>>;
+}
+
+// ---------------------------------------------------------------------------
+// DiLoCo
+// ---------------------------------------------------------------------------
+
+/** A DiLoCo server entry returned by ``GET /api/diloco/servers``. The
+ *  unified list mixes local (forgather_server-spawned), user-added
+ *  registered, and cluster (peer-attested via the master DiLoCo
+ *  inventory) entries. Cluster entries surface peer-spawned servers
+ *  from any node in the cluster — the proxy resolves tokens
+ *  server-side so the browser never handles the upstream bearer. */
+export interface DiLoCoServer {
+  id: string;
+  label: string;
+  base_url: string;
+  source: "local" | "registered" | "cluster";
+  host?: string | null;
+  port?: number | null;
+  // Local-only:
+  queue_id?: string | null;
+  alive?: boolean | null;
+  // Registered + cluster:
+  has_auth_token?: boolean | null;
+  verify_tls?: boolean | null;
+  // Cluster-only:
+  peer_node_id?: string | null;
+  healthy?: boolean | null;
+}
+
+/** A user-added external DiLoCo server entry from ``GET /api/diloco/registry``. */
+export interface DiLoCoRegistryEntry {
+  id: string;
+  label: string;
+  base_url: string;
+  has_auth_token: boolean;
+  verify_tls?: boolean;
+}
+
+export interface AddDiLoCoRegistryEntryRequest {
+  label?: string;
+  base_url: string;
+  auth_token?: string;
+  verify_tls?: boolean;
+}
+
+/** One worker row inside DiLoCoStatus.workers. */
+export interface DiLoCoWorkerStatus {
+  hostname?: string;
+  registered_at?: number;
+  last_heartbeat?: number;
+  sync_round?: number;
+  last_sync_server_round?: number;
+  steps_per_second?: number;
+  /** Worker's local output dir, reported at registration. Lets the
+   *  DiLoCo view correlate a worker to its forgather job by output_dir
+   *  when the worker-id was renamed away from the job's queue_id (e.g. a
+   *  resumable run reusing a stable worker name). See issue #103. */
+  output_dir?: string | null;
+  /** Latest sanitized training-stats snapshot the worker reported on its
+   *  heartbeat. Shape matches ``forgather.ml.diloco.stats._STAT_FIELDS``;
+   *  every key is optional and numeric. Carries the trainer-control
+   *  parity fields (``global_step`` / ``epoch`` / ``learning_rate``) so
+   *  the per-worker stats row can render without a JobRecord on this
+   *  node — essential for cross-node DiLoCo where the trainer lives on
+   *  a peer. */
+  stats?: Record<string, number> | null;
+  /** Worker-reported DiLoCo sync metrics, sanitized server-side by
+   *  ``sanitize_sync_state`` (schema =
+   *  ``forgather.ml.diloco.stats._SYNC_STATE_FIELDS``). Present
+   *  when the worker reports sync-state on its heartbeat (default on;
+   *  ``DILOCO_REPORT_SYNC_STATE=0`` to omit). For an off-server backend like
+   *  shared-memory the server's own per-worker ``sync_round`` stays 0 — these
+   *  are the only progress signal, so ``sync_count`` is the round counter. */
+  sync_state?: {
+    sync_count?: number;
+    last_sync_time?: number;
+    total_sync_time?: number;
+    last_send_mb?: number;
+    last_recv_mb?: number;
+    sync_every?: number;
+  } | null;
+}
+
+/** Upstream ``/status`` response. Field set tracks DiLoCoServer._handle_status. */
+/** Token-budget progress for the dashboard bar / CLI status line. */
+export interface DiLoCoTokenProgress {
+  tokens_completed: number;
+  token_budget: number;
+  /** 0..1, clamped. */
+  fraction: number;
+  /** Rolling tokens/sec over the recent window; null until estimable. */
+  tokens_per_second: number | null;
+  /** Seconds remaining at the rolling rate; null when rate unknown/zero. */
+  eta_seconds: number | null;
+  rate_window_seconds: number;
+  budget_stop_sent: boolean;
+}
+
+export interface DiLoCoStatus {
+  status?: string;
+  mode?: "sync" | "async";
+  sync_round?: number;
+  num_workers?: number;
+  num_registered?: number;
+  workers?: Record<string, DiLoCoWorkerStatus>;
+  pending_submissions?: string[];
+  started_at?: number;
+  uptime_seconds?: number;
+  total_submissions?: number;
+  dn_buffer_size?: number;
+  dn_buffered?: number;
+  dylu_enabled?: boolean;
+  dylu_base_sync_every?: number;
+  fragment_submissions?: number;
+  total_worker_deaths?: number;
+  heartbeat_timeout?: number;
+  min_workers?: number;
+  token_budget?: number;
+  budget_stop_sent?: boolean;
+  /** Token-budget progress + rolling-rate ETA (present when token_budget>0). */
+  token_progress?: DiLoCoTokenProgress;
+  outer_lr?: number;
+  outer_momentum?: number;
+  save_dir?: string;
+  model_params?: number;
+  model_size_mb?: number;
+  /** Unified aggregate training stats collected from all workers. */
+  aggregate_stats?: DiLoCoAggregateStats;
+}
+
+/** Server-side aggregate training statistics (see diloco/stats.py).
+ *  Lifetime counters are cumulative across the server's checkpoints; the
+ *  gauges sum/average over the workers currently reporting; the losses are
+ *  smoothed EMAs (null until first reported). */
+export interface DiLoCoAggregateStats {
+  total_tokens?: number;
+  total_flos?: number;
+  total_steps?: number;
+  tok_per_sec?: number;
+  mfu?: number;
+  peak_memory?: number;
+  grad_norm?: number | null;
+  train_loss?: number | null;
+  eval_loss?: number | null;
+  eval_step?: number | null;
+  num_reporting?: number;
+}
+
+/** One logged aggregate-stats snapshot (a row in the server's stats log). */
+export interface DiLoCoStatsRecord {
+  global_step: number;
+  sync_round?: number;
+  train_loss?: number | null;
+  eval_loss?: number | null;
+  eval_step?: number | null;
+  total_tokens?: number;
+  tok_per_sec?: number;
+  mfu?: number;
+  [k: string]: number | null | undefined;
+}
+
+/** Response of ``GET /api/diloco/stats-history`` — the aggregate-stats history
+ *  for plotting, downsampled to at most ``max_points`` (latest kept). */
+export interface DiLoCoStatsHistory {
+  records: DiLoCoStatsRecord[];
+  count: number;
+  downsampled: boolean;
+}
+
+/** One entry in the upstream ``/known_workers`` roster. */
+export interface DiLoCoKnownWorker {
+  worker_id: string;
+  /** Last-reported local output dir (the worker-id-suffixed dir whose
+   *  checkpoint a relaunch under this id would resume from). */
+  output_dir?: string | null;
+  last_registered?: number | null;
+  /** True iff currently registered — such names can't be relaunched. */
+  running: boolean;
+}
+
+/** Upstream ``/known_workers`` response: every worker_id the server has
+ *  ever seen, persisted with its checkpoints. The submit UI offers the
+ *  not-running entries for checkpoint-resuming relaunch (issue #103). */
+export interface DiLoCoKnownWorkers {
+  workers: DiLoCoKnownWorker[];
+}
+
+/** Upstream ``/info`` response — additive to /status, captures the
+ *  slower-moving facts a client needs to pick compatible settings. */
+export interface DiLoCoInfo {
+  output_dir?: string;
+  mode?: "sync" | "async";
+  async_mode?: boolean;
+  num_workers?: number;
+  num_parameters?: number;
+  model_size_mb?: number;
+  dylu_enabled?: boolean;
+  dylu_base_sync_every?: number;
+  // Coarse model fingerprint; the worker validates a cached model
+  // bundle and uses it as an early compatibility gate (issue #53).
+  model_hash?: string;
+  // Marks the four settings below as server-owned (no client override).
+  settings_authority?: string;
+  expected_client_settings?: {
+    sync_every?: number | null;
+    dylu?: boolean;
+    /** Verbose per-round sync logging (off by default); server-authoritative. */
+    verbose_sync?: boolean;
+    /** Wire precision (issue #130). Four server-authoritative knobs
+     *  covering each direction × dtype-vs-SR. Workers adopt these
+     *  verbatim. The dtype enum is currently ``"fp32" | "bf16"``;
+     *  fp8 variants slot in as a future pure-addition. */
+    upload_dtype?: "fp32" | "bf16";
+    upload_sr?: boolean;
+    download_dtype?: "fp32" | "bf16";
+    download_sr?: boolean;
+    /** Deprecated alias kept for older servers that only advertise the
+     *  single boolean (no four-knob keys). The post-#130 server still
+     *  emits this so pre-#130 workers reading it stay compatible. */
+    bf16_comm?: boolean;
+    num_fragments_min?: number;
+    num_fragments_default?: number;
+    heartbeat_timeout?: number;
+    /** Bulk-tensor wire codec (issue #154). Server-authoritative; workers
+     *  adopt it so both legs agree. "pickle" (default) is back-compatible. */
+    wire_format?: "pickle" | "safetensors";
+    /** Sync backend the group must use (issue #154). The server declares it;
+     *  workers validate their own launched backend against it (fail loud on
+     *  disagreement). They cannot adopt it — it fixes the launch topology. */
+    backend?: "http" | "shared_memory" | "collective";
+  };
+  /** Bulk transport negotiation (issue #154). "grpc" when the gRPC bulk
+   *  listener is up, else "http" (the default + universal fallback). */
+  transport?: "grpc" | "http";
+  /** host:port a worker dials for the gRPC bulk legs when transport="grpc";
+   *  null/absent for http. */
+  grpc_endpoint?: string | null;
+}
+
+/** Summary entry from ``GET /api/diloco/work-queues``. One per
+ *  ``(dataset_id, shuffle_seed)`` pair active on the upstream
+ *  server. No bitmaps — fetch the detail endpoint for those.
+ *  ``hint`` carries the load args the first registering worker
+ *  shipped (path / name / split / revision / data_files) so the
+ *  webui can render a readable label next to the otherwise-opaque
+ *  ``dataset_id`` hash. Fields are absent when the worker omitted
+ *  them or for legacy server builds. */
+export interface DiLoCoQueueSummary {
+  dataset_id: string;
+  shuffle_seed: number;
+  total_units: number;
+  issued_count: number;
+  completed_count: number;
+  hint: {
+    length: number;
+    source?: string | null;
+    path?: string;
+    name?: string;
+    split?: string;
+    revision?: string;
+    data_files?: string[];
+  };
+}
+
+/** Full detail from ``GET /api/diloco/work-queue``. ``*_bitmap_b64``
+ *  is ``K`` bits packed little-endian per byte, base64-encoded —
+ *  decode client-side to drive the per-unit heatmap. */
+export interface DiLoCoQueueDetail extends DiLoCoQueueSummary {
+  issued_bitmap_b64: string;
+  completed_bitmap_b64: string;
+  by_worker: Record<
+    string,
+    { units_issued: number; units_completed: number }
+  >;
 }
 
 export const api = {
@@ -1120,6 +1559,8 @@ export const api = {
     default_config?: string;
     project_dir_name?: string | null;
     copy_from?: string | null;
+    meta_template?: string | null;
+    values?: Record<string, string> | null;
   }): Promise<{ project_dir: string }> => {
     const r = await fetch("/api/workspace/new-project", {
       method: "POST",
@@ -1141,11 +1582,20 @@ export const api = {
     project_dir: string,
     kind: "config" | "template",
     name: string,
+    opts?: {
+      meta_template?: string;
+      values?: Record<string, string>;
+    },
   ): Promise<{ path: string }> => {
+    const body: Record<string, unknown> = { project_dir, kind, name };
+    if (opts?.meta_template) {
+      body.meta_template = opts.meta_template;
+      body.values = opts.values ?? {};
+    }
     const r = await fetch("/api/project/new-template", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ project_dir, kind, name }),
+      body: JSON.stringify(body),
     });
     if (!r.ok) {
       let detail = await r.text();
@@ -1158,6 +1608,8 @@ export const api = {
     }
     return r.json();
   },
+  listMetaTemplates: () =>
+    fetchJson<MetaCategory[]>(`/api/project/meta-templates`),
   putTemplateSource: async (
     path: string,
     content: string,
@@ -1311,6 +1763,16 @@ export const api = {
       throw new Error(detail);
     }
     return r.json();
+  },
+  /** Trigger a native browser download for an arbitrary file on the
+   *  server. Uses a hidden <a> element pointed at the download endpoint. */
+  downloadFile: (path: string) => {
+    const a = document.createElement("a");
+    a.href = `/api/fs/download?path=${encodeURIComponent(path)}`;
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
   },
   listGpus: () => fetchJson<GpuInfo[]>("/api/gpus"),
   /** Returns null when the server is in standalone mode. */
@@ -1682,20 +2144,6 @@ export const api = {
     }
     return r.json() as Promise<ServiceStatus>;
   },
-  ensureDatasetServerConfigStub: async (): Promise<{
-    path: string;
-    created: boolean;
-  }> => {
-    const r = await fetch("/api/dataset-server/config/ensure-stub", {
-      method: "POST",
-    });
-    if (!r.ok) {
-      const detail = await r.text();
-      throw new Error(`${r.status} ${r.statusText}: ${detail}`);
-    }
-    return r.json();
-  },
-
   listLocalDatasetServers: () =>
     fetchJson<DatasetServerLocal[]>("/api/dataset-servers/local"),
   localDatasetServerBundle: (queue_id: string) =>
@@ -1727,6 +2175,53 @@ export const api = {
       const detail = await r.text();
       throw new Error(`${r.status} ${r.statusText}: ${detail}`);
     }
+  },
+
+  // User-added inference servers. Same CRUD shape as the dataset-server
+  // registry — the picker in InferenceModelPanel surfaces these alongside
+  // running local/cluster servers so operators don't have to retype
+  // external URLs (vLLM, remote OpenAI-compatible boxes) every session.
+  listUserInferenceServers: () =>
+    fetchJson<InferenceServerUser[]>("/api/inference-servers/user"),
+  addUserInferenceServer: async (
+    req: AddInferenceServerRequest,
+  ): Promise<InferenceServerUser> => {
+    const r = await fetch("/api/inference-servers/user", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(req),
+    });
+    if (!r.ok) {
+      const detail = await r.text();
+      throw new Error(`${r.status} ${r.statusText}: ${detail}`);
+    }
+    return r.json();
+  },
+  deleteUserInferenceServer: async (id: string): Promise<void> => {
+    const r = await fetch(
+      `/api/inference-servers/user/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+    );
+    if (!r.ok) {
+      const detail = await r.text();
+      throw new Error(`${r.status} ${r.statusText}: ${detail}`);
+    }
+  },
+  /** Reveal the stored bearer token for a user-added entry — only
+   *  called when the operator explicitly asks (Show / Copy on the
+   *  Auth-token field), so the secret crosses the wire on demand
+   *  rather than every time a server is picked. Refused server-side
+   *  in demo mode (403). */
+  getUserInferenceServerToken: async (id: string): Promise<string> => {
+    const r = await fetch(
+      `/api/inference-servers/user/${encodeURIComponent(id)}/token`,
+    );
+    if (!r.ok) {
+      const detail = await r.text();
+      throw new Error(`${r.status} ${r.statusText}: ${detail}`);
+    }
+    const body = (await r.json()) as { auth_token: string };
+    return body.auth_token ?? "";
   },
 
   // Proxy GETs. ``token`` is the upstream bearer that's forwarded via
@@ -1818,6 +2313,19 @@ export const api = {
    *  a smaller payload for the Explore + Servers tabs. */
   getClusterDatasetServers: () =>
     fetchJson<ClusterDatasetServer[]>("/api/cluster/dataset_servers"),
+  /** Does ``auto`` routing have a dataset server to route to? Picks the
+   *  submit dialogs' default dataset source. */
+  getClusterDatasetRouting: () =>
+    fetchJson<ClusterDatasetRouting>("/api/cluster/dataset_routing"),
+  /** Cluster-aggregated inference servers (master-polled + health-
+   *  tracked). Includes ``auth_token`` per entry so the
+   *  InferenceModelPanel can pin the bearer in the
+   *  ``X-Inference-Auth-Token`` header when dialling a remote-peer
+   *  upstream — same surface the per-job ``auth_token`` on
+   *  :ref:`/api/jobs` already exposes for locally-spawned servers.
+   *  Returns an empty list when cluster mode is inactive. */
+  getClusterInferenceServers: () =>
+    fetchJson<ClusterInferenceServer[]>("/api/cluster/inference_servers"),
   /** Wake the master's collect/health/refresh loops on demand.
    *  Best-effort — fire-and-forget. Used right after a registry
    *  add/delete so the cluster inventory reflects the change within
@@ -1889,6 +2397,23 @@ export const api = {
 
   docsFile: (path: string) =>
     fetchJson<DocsFile>(`/api/docs/file?path=${encodeURIComponent(path)}`),
+  docsSearch: (q: string, mode: DocsSearchMode = "keyword", limit = 8) =>
+    fetchJson<DocsSearchResult>(
+      `/api/docs/search?q=${encodeURIComponent(q)}&limit=${limit}&mode=${mode}`,
+    ),
+  renderMath: async (
+    items: { tex: string; display: boolean }[],
+  ): Promise<MathRenderResult[]> => {
+    const r = await fetch("/api/math/render", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ items }),
+    });
+    if (!r.ok) {
+      throw new ApiError(r.status, r.statusText, await readErrorDetail(r));
+    }
+    return ((await r.json()) as { results: MathRenderResult[] }).results;
+  },
   docsAssetUrl: (path: string): string =>
     `/api/docs/asset?path=${encodeURIComponent(path)}`,
   projectAssetUrl: (project_dir: string, asset: string): string =>
@@ -1992,6 +2517,114 @@ export const api = {
         // not JSON
       }
       throw new Error(detail);
+    }
+  },
+
+  // ----- DiLoCo -----------------------------------------------------------
+  /** Unified list (local + registered; cluster added in a follow-up). */
+  listDiLoCoServers: () => fetchJson<DiLoCoServer[]>("/api/diloco/servers"),
+  /** Live status snapshot proxied from ``GET <base>/status``. */
+  diLoCoServerStatus: (base: string) =>
+    fetchJson<DiLoCoStatus>(
+      `/api/diloco/server-status?base=${encodeURIComponent(base)}`,
+    ),
+  /** Slower-moving facts (output_dir, num_parameters,
+   *  expected_client_settings) proxied from ``GET <base>/info``. */
+  diLoCoServerInfo: (base: string) =>
+    fetchJson<DiLoCoInfo>(
+      `/api/diloco/server-info?base=${encodeURIComponent(base)}`,
+    ),
+  /** Roster of every worker the server has ever seen, with a per-worker
+   *  ``running`` flag. The submit modal offers the not-running names so an
+   *  operator can relaunch a worker under its old id and resume from that
+   *  worker's checkpoint (issue #103). */
+  diLoCoKnownWorkers: (base: string) =>
+    fetchJson<DiLoCoKnownWorkers>(
+      `/api/diloco/known-workers?base=${encodeURIComponent(base)}`,
+    ),
+  /** Generate ``count`` memorable, mutually-unique worker names for the
+   *  submit modal's batch-spawn pool. ``exclude`` carries names already in
+   *  the pool so the returned batch is disjoint from them (issue: batch
+   *  worker submit). Server-side rejection sampling guarantees the count. */
+  generateDiLoCoWorkerNames: async (
+    count: number,
+    exclude: string[] = [],
+  ): Promise<string[]> => {
+    const r = await fetch("/api/diloco/generate-worker-names", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ count, exclude }),
+    });
+    if (!r.ok) {
+      const detail = await r.text();
+      throw new Error(`${r.status} ${r.statusText}: ${detail}`);
+    }
+    return (await r.json()).names as string[];
+  },
+  /** Summaries of all work-unit dispatch queues on the upstream
+   *  DiLoCo server. Empty list when work-dispatch isn't being used. */
+  diLoCoWorkQueues: (base: string) =>
+    fetchJson<DiLoCoQueueSummary[]>(
+      `/api/diloco/work-queues?base=${encodeURIComponent(base)}`,
+    ),
+  /** Full state of a single queue, including base64 bitmaps for the
+   *  per-unit heatmap and per-worker counters. */
+  diLoCoWorkQueue: (base: string, dataset_id: string, shuffle_seed: number) =>
+    fetchJson<DiLoCoQueueDetail>(
+      `/api/diloco/work-queue?base=${encodeURIComponent(base)}` +
+        `&dataset_id=${encodeURIComponent(dataset_id)}` +
+        `&shuffle_seed=${shuffle_seed}`,
+    ),
+  /** Aggregate-stats history (proxied from ``GET <base>/stats_history``) for
+   *  the loss-curve plot. Downsampled server-side to ``maxPoints``. */
+  diLoCoStatsHistory: (base: string, maxPoints = 2000) =>
+    fetchJson<DiLoCoStatsHistory>(
+      `/api/diloco/stats-history?base=${encodeURIComponent(base)}` +
+        `&max_points=${maxPoints}`,
+    ),
+  /** Proxy POST ``<base>/control/{action}`` with an opaque JSON body. */
+  diLoCoServerControl: async (
+    base: string,
+    action: string,
+    body: Record<string, unknown> = {},
+  ) => {
+    const r = await fetch(
+      `/api/diloco/server-control/${encodeURIComponent(action)}?base=${encodeURIComponent(base)}`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body ?? {}),
+      },
+    );
+    if (!r.ok) {
+      const detail = await r.text();
+      throw new Error(`${r.status} ${r.statusText}: ${detail}`);
+    }
+    return r.json();
+  },
+  listDiLoCoRegistry: () =>
+    fetchJson<DiLoCoRegistryEntry[]>("/api/diloco/registry"),
+  addDiLoCoRegistryEntry: async (
+    req: AddDiLoCoRegistryEntryRequest,
+  ): Promise<DiLoCoRegistryEntry> => {
+    const r = await fetch("/api/diloco/registry", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(req),
+    });
+    if (!r.ok) {
+      const detail = await r.text();
+      throw new Error(`${r.status} ${r.statusText}: ${detail}`);
+    }
+    return r.json();
+  },
+  deleteDiLoCoRegistryEntry: async (id: string): Promise<void> => {
+    const r = await fetch(`/api/diloco/registry/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+    if (!r.ok) {
+      const detail = await r.text();
+      throw new Error(`${r.status} ${r.statusText}: ${detail}`);
     }
   },
 };

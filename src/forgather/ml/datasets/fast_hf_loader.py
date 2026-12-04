@@ -86,6 +86,7 @@ def _make_dataset(
     reset_length_on_iter: bool,
     slice_start=None,
     slice_end=None,
+    load_args: Optional[Dict[str, Any]] = None,
 ) -> ComposableIterableDataset:
     """
     Build the public-facing wrapper around an `ArrowBackend`. Applies
@@ -96,6 +97,7 @@ def _make_dataset(
         backend,
         length_estimate=length_estimate,
         reset_length_on_iter=reset_length_on_iter,
+        load_args=load_args,
     )
     if slice_start is not None or slice_end is not None:
         ds = ds.slice(slice_start, slice_end)
@@ -631,7 +633,7 @@ def _local_load_iterable_dataset(
         loader = FastDatasetLoaderSimple(index_dir=index_dir)
     else:
         loader = get_default_loader()
-    return loader.load_iterable(
+    ds = loader.load_iterable(
         path=path,
         name=name,
         split=split,
@@ -643,6 +645,24 @@ def _local_load_iterable_dataset(
         reset_length_on_iter=reset_length_on_iter,
         **load_dataset_kwargs,
     )
+    # Stamp the canonical load identity so DiLoCo work-unit dispatch
+    # can compute a stable dataset_id off the resulting composable.
+    # The split is normalized to the base name (any slice notation has
+    # already been parsed into the wrapper's _split_start_idx /
+    # _split_end_idx by load_iterable). The fallback path that returns
+    # a raw HF iterable (rare; only when Arrow files can't be located)
+    # doesn't carry _load_args — DiLoCo dispatch is unsupported there
+    # by design.
+    base_split = _parse_split_notation(split)[0] if split else split
+    if isinstance(ds, ComposableIterableDataset):
+        ds._load_args = {
+            "path": path,
+            "name": name,
+            "split": base_split,
+            "data_files": data_files,
+            "revision": revision,
+        }
+    return ds
 
 
 def _remote_load_iterable_dataset(
@@ -697,7 +717,10 @@ def _remote_load_iterable_dataset(
         body = _do_load_once(server_url, token, load_args)
     except DatasetServerUnreachable as exc:
         raise RuntimeError(
-            f"Could not reach dataset server at {server_url}: {exc}"
+            f"Could not reach dataset server at {server_url}: "
+            f"{str(exc).rstrip('.')}. If you don't intend to use a dataset "
+            "server, set the dataset source to 'Local' (CLI: --dataset "
+            "local) to load the dataset in-process."
         ) from exc
     backend = ResilientRemoteBackend(
         server_url,
@@ -707,10 +730,15 @@ def _remote_load_iterable_dataset(
         length=body.get("length"),
         column_names=body.get("column_names"),
     )
+    # Note: DiLoCo work-unit dispatch is enabled at the composable
+    # level by preprocess_dataset()'s shard_dataset.method='work_units'
+    # branch, after the wrapper carries slice/shard state. Loading
+    # itself is dispatch-agnostic.
     ds = ComposableIterableDataset(
         backend,
         length_estimate=length_estimate,
         reset_length_on_iter=reset_length_on_iter,
+        load_args=load_args,
     )
     if slice_start is not None or slice_end is not None:
         ds = ds.slice(slice_start, slice_end)
@@ -762,10 +790,14 @@ def _auto_load_iterable_dataset(
         load_args=load_args,
         resolver=resolver,
     )
+    # Note: DiLoCo work-unit dispatch is enabled at the composable
+    # level by preprocess_dataset()'s shard_dataset.method='work_units'
+    # branch, after the wrapper carries slice/shard state.
     ds = ComposableIterableDataset(
         backend,
         length_estimate=length_estimate,
         reset_length_on_iter=reset_length_on_iter,
+        load_args=load_args,
     )
     if slice_start is not None or slice_end is not None:
         ds = ds.slice(slice_start, slice_end)

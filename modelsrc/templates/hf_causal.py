@@ -33,7 +33,7 @@ model_type = "{{ model_type }}"
 
 class DynamicCausalLMConfig(PretrainedConfig):
     model_type = model_type
-    keys_to_ignore_at_inference = ["past_key_values"]
+    keys_to_ignore_at_inference = ["past_key_values", "cache"]
     use_cache = {{ use_cache | default(True) }}
     base_model_tp_plan = {{ base_model_tp_plan | default(None) }}
     base_model_pp_plan = {{ base_model_pp_plan | default(None) }}
@@ -187,6 +187,12 @@ class DynamicCasualLM(GenerationMixin, PreTrainedModel):
         """
         for fqn in self._pp_plan.keys():
             split_fqn = fqn.split('.')
+            # Top-level entries (e.g. "lm_head", from the class-level _pp_plan,
+            # which transformers merges into the instance plan) are already real
+            # attributes; proxying them makes __getattr__ recurse via
+            # get_submodule().
+            if len(split_fqn) == 1:
+                continue
             module_name = split_fqn[-1]
             parent_fqn = ".".join(split_fqn[:-1])
 
@@ -289,6 +295,18 @@ class DynamicCasualLM(GenerationMixin, PreTrainedModel):
         # TODO: Allow the default to be True, then uncomment
         # if return_dict is None:
         #    return_dict = getattr(self.config, "return_dict", None)
+
+        # Newer transformers renamed the KV-cache kwarg to `cache` (generate()
+        # passes it under that name). Without this alias it falls into **kwargs
+        # unused, so each decode step runs cache-less on just the new token.
+        cache = kwargs.pop("cache", None)
+        if cache is not None:
+            if past_key_values is not None and past_key_values is not cache:
+                raise ValueError(
+                    "Pass the KV cache as either `cache` or `past_key_values`, "
+                    "not both with different objects"
+                )
+            past_key_values = cache
 
         outputs: BaseModelOutputWithPast = self.causal_lm(
             input_ids=input_ids,

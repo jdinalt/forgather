@@ -12,7 +12,8 @@ Detection is two-tier:
 2. The saved state_dict contains torchao tensor subclasses. We reconstruct
    the base config from the subclass type and its attributes. v1 supports
    :data:`IntxUnpackedToInt8Tensor` (``int8-dynamic-act-int4-weight``) and
-   :data:`Int4Tensor` (``int4-weight-only``); the ``float8`` recipe is
+   :data:`Int4TilePackedTo4dTensor` (``int4-weight-only``; torchao's
+   ``plain``-packed :data:`Int4Tensor` is also recognised); the ``float8`` recipe is
    only available via the config.json hint (saving its tensor subclass
    for state_dict-only reload would need SM ≥8.9 hardware at finalize
    time, which we can't test on common GPUs).
@@ -54,9 +55,102 @@ def install_torchao_quantization(module, base_config) -> None:
     from torchao.quantization import quantize_
     from torchao.quantization.qat import QATConfig
 
+    from forgather.ml.qat_recipes import qat_prepare_config, requires_cuda_bf16
+
+    tinygemm = requires_cuda_bf16(base_config)
+    if tinygemm:
+        _check_cuda_bf16_linears(module)
+        prescaled = _prescale_linear_weights(module)
+
     _register_torchao_safe_globals()
-    quantize_(module, QATConfig(base_config, step="prepare"))
+    quantize_(module, QATConfig(qat_prepare_config(base_config), step="prepare"))
     quantize_(module, QATConfig(base_config, step="convert"))
+
+    if tinygemm:
+        _undo_prescale(module, prescaled)
+
+
+# torchao 0.16's tinygemm qparams (Int4TilePackedTo4dTensor.from_hp ->
+# _choose_qparams_affine_tinygemm) clamp every group scale to at least
+# torch.finfo(bfloat16).eps = 2**-7, and Int4WeightOnlyConfig exposes no eps.
+# A group of 128 weights needs a value range above 15 * 2**-7 ~= 0.117 to
+# escape the clamp, so typical trained weights (std ~0.01-0.03) are rounded
+# 1-4x too coarsely: relative weight error 0.11-0.45 instead of ~0.10. It also
+# diverges from the QAT fake quantizer, which has no such clamp. Quantizing
+# weights multiplied by a power of two and dividing the stored scales and
+# zero points by it afterwards gives exactly the unclamped min/max
+# quantization (power-of-two scaling is exact in bf16).
+# Remove once torchao fixes the default or exposes eps (issue #247).
+_TINYGEMM_PRESCALE = 2.0**12
+
+
+def _prescale_linear_weights(module) -> list[str]:
+    """Multiply every nn.Linear weight by _TINYGEMM_PRESCALE; return names."""
+    import torch
+
+    names = []
+    with torch.no_grad():
+        for name, m in module.named_modules():
+            if isinstance(m, torch.nn.Linear):
+                m.weight.mul_(_TINYGEMM_PRESCALE)
+                names.append(name)
+    return names
+
+
+def _undo_prescale(module, names: list[str]) -> None:
+    """Undo _prescale_linear_weights after convert, or raise.
+
+    Tile-packed weights get their scale/zero divided back; linears torchao
+    left unquantized get their weight divided back. Anything else means the
+    torchao internals changed and the model would be silently mis-scaled.
+    """
+    import torch
+
+    modules = dict(module.named_modules())
+    with torch.no_grad():
+        for name in names:
+            w = modules[name].weight
+            cls_name = type(w).__name__
+            if cls_name == "Int4TilePackedTo4dTensor":
+                sz = getattr(w, "scale_and_zero", None)
+                if not isinstance(sz, torch.Tensor) or sz.shape[-1] != 2:
+                    raise RuntimeError(
+                        f"{name!r}: Int4TilePackedTo4dTensor has no "
+                        "scale_and_zero[..., 2] tensor; torchao internals "
+                        "changed, update quantization_detect._undo_prescale"
+                    )
+                sz.div_(_TINYGEMM_PRESCALE)
+            elif type(w) in (torch.Tensor, torch.nn.Parameter):
+                w.div_(_TINYGEMM_PRESCALE)
+            else:
+                raise RuntimeError(
+                    f"{name!r}: unexpected weight type {cls_name} after "
+                    "int4-weight-only convert; cannot undo the tinygemm "
+                    "pre-scale"
+                )
+
+
+def _check_cuda_bf16_linears(module) -> None:
+    """Raise if any nn.Linear weight is not bf16 on CUDA.
+
+    int4-weight-only (tile_packed_to_4d) packs weights for torch's CUDA
+    tinygemm kernel, which accepts only bf16 and has no CPU implementation.
+    Fail here with an actionable message rather than deep inside torchao.
+    """
+    import torch
+
+    for name, m in module.named_modules():
+        if not isinstance(m, torch.nn.Linear):
+            continue
+        w = m.weight
+        if w.device.type != "cuda" or w.dtype != torch.bfloat16:
+            raise ValueError(
+                "int4-weight-only quantization needs the model in bfloat16 on "
+                "a CUDA GPU with compute capability 8.0+ (it uses torch's "
+                f"tinygemm int4 kernel); {name!r} has dtype {w.dtype} on "
+                f"{w.device}. Construct/load the model with dtype bfloat16 "
+                "on a CUDA device."
+            )
 
 
 _TORCHAO_SAFE_GLOBALS_REGISTERED = False
@@ -182,13 +276,21 @@ def _base_config_from_tensor(t):
             weight_granularity=PerGroup(group_size=int(group_size)),
         )
 
-    if cls_name == "Int4Tensor":
-        # int4-weight-only: group_size is dim-1 of block_size.
+    if cls_name in ("Int4TilePackedTo4dTensor", "Int4Tensor"):
+        # int4-weight-only: group_size is dim-1 of block_size. Forgather's
+        # recipe uses tile_packed_to_4d; Int4Tensor is torchao's "plain"
+        # packing (needs the mslk kernel package to run).
         from torchao.quantization import Int4WeightOnlyConfig
 
         block = getattr(t, "block_size", None)
         group_size = block[1] if block is not None and len(block) == 2 else 128
-        return Int4WeightOnlyConfig(group_size=int(group_size))
+        if cls_name == "Int4TilePackedTo4dTensor":
+            packing = "tile_packed_to_4d"
+        else:
+            packing = "plain"
+        return Int4WeightOnlyConfig(
+            group_size=int(group_size), int4_packing_format=packing
+        )
 
     return None
 

@@ -5,7 +5,7 @@
     -- set ns.config_name = "load_dataset"
     -- set ns.config_description = "A template for loading datasets"
     -- set ns.main_feature = "text"
-    -- set ns.load_method = "datasets:load_dataset"
+    -- set ns.load_method = "forgather.ml.datasets:fast_load_iterable_dataset"
     -- set ns.preprocess_method = "forgather.ml.datasets:preprocess_dataset"
 
 [main_body]
@@ -25,6 +25,7 @@
 
     [map_kwargs]
 .define: &map_kwargs !dict
+    batch_size: 32
 
     [dataset_args]
 .define: &dataset_args
@@ -37,17 +38,17 @@
 
     [train_dataset_split]
 train_dataset_split: &train_dataset_split !singleton:{{ ns.load_method }}@train_dataset_split
-    <<: *load_dataset_args
+    <<: [ {{ load_dataset_args | toyaml({}) }}, *load_dataset_args ]
     split: "train"
 
     [validation_dataset_split]
 validation_dataset_split: &validation_dataset_split !singleton:{{ ns.load_method }}@validation_dataset_split
-    <<: *load_dataset_args
+    <<: [ {{ load_dataset_args | toyaml({}) }}, *load_dataset_args ]
     split: "validation"
 
     [test_dataset_split]
 test_dataset_split: &test_dataset_split !singleton:{{ ns.load_method }}@test_dataset_split
-    <<: *load_dataset_args
+    <<: [ {{ load_dataset_args | toyaml({}) }}, *load_dataset_args ]
     split: "test"
 
     [train_dataset]
@@ -58,21 +59,29 @@ train_dataset: &train_dataset !singleton:{{ ns.preprocess_method }}@train_datase
     seed: !var [ "seed", 42 ]
     dataset: *train_dataset_split
     desc: "Train"
-   
+    partition_purpose: "train"
+
     [eval_dataset]
 eval_dataset: &eval_dataset !singleton:{{ ns.preprocess_method }}@eval_dataset
     <<: *dataset_args
--- if shard_eval is defined and not shard_eval
-    shard_dataset: False
--- endif
     dataset: *validation_dataset_split
     desc: "Validation"
+    partition_purpose: "eval"
 
     [test_dataset]
 test_dataset: &test_dataset !singleton:{{ ns.preprocess_method }}@test_dataset
     <<: *dataset_args
--- if shard_eval is defined and not shard_eval
-    shard_dataset: False
--- endif
     dataset: *test_dataset_split
     desc: "Test"
+    partition_purpose: "eval"
+
+[dynamic_args]
+    == super()
+    max_length:
+        names: "--max-length"
+        type: "int"
+        help: "Maximum length of output sequences."
+    stride:
+        names: "--stride"
+        type: "int"
+        help: "Number of tokens to repeat from previous overflowing example."

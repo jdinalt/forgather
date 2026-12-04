@@ -228,7 +228,7 @@ def pack_sequences_optimized(
     bos_token_id: Optional[int] = None,
     shuffle_output: bool = False,
     seed: Optional[int] = 42,
-) -> List[List[int]]:
+) -> Tuple[List[List[int]], List[List[int]]]:
     """
     Pack documents into bins using optimized bin-packing algorithm.
 

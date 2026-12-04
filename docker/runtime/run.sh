@@ -1,6 +1,8 @@
 #!/bin/bash
 # Launch / manage the Forgather runtime container.
 #
+# Backend for ./fgd --runtime (the supported interface — `./fgd help`).
+#
 # This script is opinionated about networking, GPU access, and the
 # auth-token surface, but it is *not* opinionated about which host
 # directories you expose into the container. NO host paths are
@@ -97,6 +99,16 @@
 #                                         #   multi-node testing flow where
 #                                         #   token wrangling across N
 #                                         #   containers is friction.
+#   INSECURE=1                            # default: unset. When set, the
+#                                         #   server starts with --insecure:
+#                                         #   plaintext HTTP on 0.0.0.0.
+#                                         #   The server refuses a
+#                                         #   non-loopback bind without TLS
+#                                         #   otherwise, so a container needs
+#                                         #   TLS_INIT (or TLS state in its
+#                                         #   volume) or this. PROTECTED-LAN
+#                                         #   ONLY: tokens cross the wire in
+#                                         #   cleartext.
 #   TLS_INIT=1                            # default: unset. When set on first
 #                                         #   start of a container whose
 #                                         #   state volume has no TLS state
@@ -142,6 +154,12 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+
+# Direct invocation is deprecated in favour of the ./fgd front-end,
+# which calls this script with FGD_INTERNAL=1.
+if [[ -z "${FGD_INTERNAL:-}" ]]; then
+    echo "[${0##*/}] note: invoking ${BASH_SOURCE[0]#"${REPO_ROOT}/"} directly is deprecated; use ./fgd (see ./fgd help)" >&2
+fi
 
 # Shared scaffold (config-file load, container_state, ensure_running,
 # common subcommand dispatch). See docker/_lib.sh for the contract.
@@ -190,6 +208,11 @@ CLUSTER_ADDRESS="${CLUSTER_ADDRESS:-}"
 # operational friction. Default off — production deployments leave the
 # token gate in place.
 NO_AUTH="${NO_AUTH:-}"
+# INSECURE=1 starts the server with --insecure: plaintext HTTP on its
+# non-loopback bind. The container's server listens on 0.0.0.0, which
+# the server refuses without TLS unless told --insecure. Protected LAN
+# only.
+INSECURE="${INSECURE:-}"
 # TLS_INIT=1 runs `forgather tls init` inside the container on first
 # start (no-op if TLS state already exists in the mounted volume).
 # Convenience for single-machine HTTPS bring-up; multi-node setups
@@ -247,9 +270,9 @@ do_create_container() {
         host)
             NET_ARGS=(--network host)
             if [[ -n "${EXTRA_PORTS}" ]]; then
-                echo "[run.sh] warning: EXTRA_PORTS is ignored under NETWORK=host" >&2
+                echo "[run.sh] warning: extra ports (--port) are ignored under host networking" >&2
             fi
-            echo "[run.sh] networking: host (multi-node-friendly; PORT/HOST_BIND/EXTRA_PORTS ignored)" >&2
+            echo "[run.sh] networking: host (multi-node-friendly; --server-port/--bind/--port ignored)" >&2
             ;;
         bridge)
             PORT_ARGS=(-p "${HOST_BIND}:${PORT}:8765")
@@ -339,10 +362,10 @@ EOF
         fi
         if [[ "${NETWORK}" != "host" ]]; then
             cat >&2 <<EOF
-[run.sh] warning: CLUSTER is set but NETWORK=${NETWORK}. Forgather's
+[run.sh] warning: --cluster is set but the network is ${NETWORK}. Forgather's
 [run.sh]   cluster discovery uses mDNS / multicast, which doesn't
 [run.sh]   traverse docker bridge networks. Peers on other nodes
-[run.sh]   will not see this server. Use NETWORK=host for multi-node.
+[run.sh]   will not see this server. Use --network host for multi-node.
 [run.sh]   See docs/guides/multi-node-training.md.
 EOF
         fi
@@ -362,43 +385,49 @@ EOF
         EXTRA_PORTS_FINAL=""
     fi
 
-    # When CLUSTER, NO_AUTH, or TLS_INIT is set, override the image's
+    # When CLUSTER, NO_AUTH, INSECURE or TLS_INIT is set, override the image's
     # default CMD so the server starts with the right flags (and TLS
     # state, if applicable). We replicate the default arguments
     # (-H 0.0.0.0 -p 8765) so operators don't have to think about the
     # base CMD; they only care about --cluster / address / auth / tls.
     CMD_ARGS=()
-    if [[ -n "${CLUSTER}" || -n "${NO_AUTH}" || -n "${TLS_INIT}" ]]; then
+    if [[ -n "${CLUSTER}" || -n "${NO_AUTH}" || -n "${INSECURE}" || -n "${TLS_INIT}" ]]; then
+        local server_args=(forgather server -H 0.0.0.0 -p 8765)
+        if [[ -n "${CLUSTER}" ]]; then
+            server_args+=(--cluster "${CLUSTER}")
+            if [[ -n "${CLUSTER_ADDRESS}" ]]; then
+                server_args+=(--cluster-address "${CLUSTER_ADDRESS}")
+            fi
+        fi
+        if [[ -n "${NO_AUTH}" ]]; then
+            server_args+=(--no-auth)
+            echo "[run.sh]   auth: DISABLED (NO_AUTH=${NO_AUTH}); trusted-LAN only" >&2
+        fi
+        if [[ -n "${INSECURE}" ]]; then
+            server_args+=(--insecure)
+            echo "[run.sh]   transport: plaintext HTTP (INSECURE=${INSECURE}); protected-LAN only" >&2
+        fi
         if [[ -n "${TLS_INIT}" ]]; then
             # Wrap server launch with a one-shot `tls init` if no TLS
             # state exists yet in the (mounted) state volume. Idempotent:
             # subsequent starts find the cert already present and skip.
+            # The server argv rides through as "$@" so no argument is
+            # re-split or re-quoted.
             CMD_ARGS=(
                 sh -c
-                'set -e; \
-                 if [ ! -f "$HOME/.config/forgather/tls/server.crt" ]; then \
-                     forgather tls init; \
-                 else \
-                     echo "[entrypoint] TLS state already present; skipping tls init"; \
-                 fi; \
-                 exec forgather server -H 0.0.0.0 -p 8765 '"$(
-                    echo -n "$([ -n "${CLUSTER}" ] && echo "--cluster ${CLUSTER}") \
-                              $([ -n "${CLUSTER_ADDRESS}" ] && echo "--cluster-address ${CLUSTER_ADDRESS}") \
-                              $([ -n "${NO_AUTH}" ] && echo "--no-auth")")
+                'set -e
+                 if [ ! -f "$HOME/.config/forgather/tls/server.crt" ]; then
+                     forgather tls init
+                 else
+                     echo "[entrypoint] TLS state already present; skipping tls init"
+                 fi
+                 exec "$@"'
+                sh
+                "${server_args[@]}"
             )
             echo "[run.sh]   tls:  TLS_INIT=${TLS_INIT}; will run 'forgather tls init' on first start if needed" >&2
         else
-            CMD_ARGS=(forgather server -H 0.0.0.0 -p 8765)
-            if [[ -n "${CLUSTER}" ]]; then
-                CMD_ARGS+=(--cluster "${CLUSTER}")
-                if [[ -n "${CLUSTER_ADDRESS}" ]]; then
-                    CMD_ARGS+=(--cluster-address "${CLUSTER_ADDRESS}")
-                fi
-            fi
-            if [[ -n "${NO_AUTH}" ]]; then
-                CMD_ARGS+=(--no-auth)
-                echo "[run.sh]   auth: DISABLED (NO_AUTH=${NO_AUTH}); trusted-LAN only" >&2
-            fi
+            CMD_ARGS=("${server_args[@]}")
         fi
     fi
 
@@ -428,35 +457,102 @@ EOF
         "${IMAGE}" \
         "${CMD_ARGS[@]}" > /dev/null
 
-    echo "[run.sh] container started; waiting for auth token..." >&2
+    echo "[run.sh] container started; waiting for the server..." >&2
+    # 2 = the server exited (already explained); 1 = no token yet.
+    local rc=0
+    print_url_banner 30 || rc=$?
+    if [[ "${rc}" == 2 ]]; then
+        exit 1
+    fi
+}
 
-    # Mirror the dev-image experience: print a clickable URL with the
-    # token embedded so the operator doesn't have to chase down
-    # `--token` on first start. The token file is created by the
-    # server on first request and persists in the state volume across
-    # restarts, so subsequent re-attaches get the same value.
-    #
-    # Under host networking the server binds 0.0.0.0:8765 directly on
-    # the host, so the URL that will Just Work from this host is
-    # http://127.0.0.1:8765 (and the LAN IP if reachable) — not
-    # ${HOST_BIND}:${PORT}, which only apply under bridge networking.
-    local url_host url_port
-    if [[ "${NETWORK}" == "host" ]]; then
+# Print the clickable logged-in URL for the running container. Host +
+# port come from the container itself (network mode / published port),
+# not from this invocation's env, so the answer is right however the
+# container was created. Waits up to ${1:-10}s for the auth token;
+# returns non-zero if it never appears.
+#
+# The operator gets a URL with the token embedded and doesn't have to
+# chase it down. The token file is created by the server on first
+# start and persists in the state volume across restarts.
+# Wait until the server answers its health endpoint, or the container
+# exits (the server is its main process). On exit, show why and the
+# usual remedy. Returns non-zero unless the server answered.
+wait_for_server() {
+    local wait="${1:-30}" i scheme
+    scheme="$(detect_scheme_in_container 2> /dev/null || echo http)"
+    for ((i = 0; i < wait; i++)); do
+        if [[ "$(docker inspect -f '{{.State.Running}}' "${NAME}" 2> /dev/null)" != true ]]; then
+            cat >&2 <<EOF
+
+[run.sh] the server exited during startup (container ${NAME} stopped).
+[run.sh] last lines of its log:
+EOF
+            local log
+            log="$(docker logs --tail 15 "${NAME}" 2>&1)"
+            sed 's/^/    /' <<< "${log}" >&2
+            # The server's TLS policy refusal: the expected first-start
+            # outcome until the container is told which way to go.
+            if grep -q "refusing to bind non-loopback host" <<< "${log}"; then
+                cat >&2 <<EOF
+
+[run.sh] The container's server listens on 0.0.0.0, which it refuses
+[run.sh] without TLS. Recreate the container with one of (plus any
+[run.sh] other options you use):
+  ./fgd --runtime recreate --tls-init    # HTTPS with a local CA
+  ./fgd --runtime recreate --insecure    # plaintext; protected LAN only
+EOF
+            fi
+            return 2
+        fi
+        if docker exec "${NAME}" python -c '
+import ssl, sys, urllib.request
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+urllib.request.urlopen(sys.argv[1] + "/api/health", timeout=2, context=ctx)
+' "${scheme}://127.0.0.1:8765" > /dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+print_url_banner() {
+    local wait="${1:-10}"
+    local url_host url_port netmode published
+    local rc=0
+    wait_for_server $((wait > 30 ? wait : 30)) || rc=$?
+    if [[ "${rc}" == 2 ]]; then
+        return 2
+    fi
+    netmode="$(docker inspect -f '{{.HostConfig.NetworkMode}}' "${NAME}" 2>/dev/null || echo bridge)"
+    if [[ "${netmode}" == "host" ]]; then
+        # The server binds 0.0.0.0:8765 directly on the host.
         url_host="127.0.0.1"
         url_port="8765"
     else
-        url_host="${HOST_BIND}"
-        url_port="${PORT}"
+        published="$(docker port "${NAME}" 8765/tcp 2>/dev/null | head -n1 || true)"
+        if [[ -n "${published}" ]]; then
+            url_host="${published%:*}"
+            url_port="${published##*:}"
+        else
+            url_host="${HOST_BIND}"
+            url_port="${PORT}"
+        fi
+        if [[ "${url_host}" == "0.0.0.0" ]]; then
+            url_host="127.0.0.1"
+        fi
     fi
 
-    local token=""
-    if token="$(read_auth_token 30)"; then
+    local token="" scheme
+    if token="$(read_auth_token "${wait}")"; then
         # Pick the scheme the server is actually serving. The server
         # picks TLS up from the shared config inside the container —
         # we report what's there so the clickable URL doesn't 400
         # with "TLS-required" or hit a TLS handshake on a plain HTTP
         # server.
-        local scheme
         scheme="$(detect_scheme_in_container)"
         cat >&2 <<EOF
 
@@ -466,9 +562,9 @@ EOF
   url (plain):      ${scheme}://${url_host}:${url_port}/
   auth token:       ${token}
 
-Re-fetch later:   docker/runtime/run.sh --token
-Diagnostic shell: docker/runtime/run.sh --shell
-Server logs:      docker/runtime/run.sh --logs
+Re-fetch later:   ./fgd --runtime url
+Diagnostic shell: ./fgd --runtime shell
+Server logs:      ./fgd --runtime logs
 EOF
         if [[ "${scheme}" == "https" ]]; then
             cat >&2 <<EOF
@@ -480,24 +576,24 @@ EOF
 [run.sh] See docs/operations/tls.md for the full distribution flow.
 EOF
         fi
-    else
-        local scheme
-        scheme="$(detect_scheme_in_container 2>/dev/null || echo http)"
-        cat >&2 <<EOF
+        return 0
+    fi
+    scheme="$(detect_scheme_in_container 2>/dev/null || echo http)"
+    cat >&2 <<EOF
 
 [run.sh] container is running but the auth token file hasn't appeared yet.
 [run.sh] Re-check with:
-  docker/runtime/run.sh --token
-  docker/runtime/run.sh --logs
+  ./fgd --runtime url
+  ./fgd --runtime logs
 
   url:    ${scheme}://${url_host}:${url_port}/
 EOF
-    fi
+    return 1
 }
 
 # ---------- pre-parse: --dev [PATH] -------------------------------
-# Recognized anywhere in the argv (typical positions: before
-# `--recreate` or alone). Sets DEV; the rest of the dispatch logic
+# Recognized anywhere in the argv up to `--exec`, whose arguments are
+# the command to run (typical positions: before `--recreate` or alone). Sets DEV; the rest of the dispatch logic
 # operates on the unchanged subcommand position (--recreate, --shell,
 # etc.). DEV may also have come from the env or the docker.env config
 # file — the flag just provides a CLI shortcut.
@@ -512,6 +608,10 @@ while [[ $# -gt 0 ]]; do
             else
                 DEV=1
             fi
+            ;;
+        --exec)
+            PARSED_ARGS+=("$@")
+            break
             ;;
         *)
             PARSED_ARGS+=("$1")
@@ -549,9 +649,29 @@ case "${1:-}" in
     --token)
         lib_ensure_running
         if ! read_auth_token 10; then
-            echo "[run.sh] timed out waiting for auth token; check 'docker/runtime/run.sh --logs'" >&2
+            echo "[run.sh] timed out waiting for auth token; check './fgd --runtime logs'" >&2
             exit 1
         fi
+        ;;
+    --url)
+        lib_ensure_running
+        print_url_banner 10
+        ;;
+    --exec)
+        # Run a command as the in-image user (fgd's `exec`). Allocate a
+        # TTY only when attached to one, so it also works in scripts.
+        shift
+        if [[ $# -eq 0 ]]; then
+            echo "[run.sh] --exec needs a command" >&2
+            exit 2
+        fi
+        lib_ensure_running
+        lib_wait_for_entrypoint_remap
+        TTY_ARGS=(-i)
+        if [[ -t 0 && -t 1 ]]; then
+            TTY_ARGS=(-it -e "TERM=${TERM:-xterm-256color}")
+        fi
+        exec docker exec "${TTY_ARGS[@]}" -u forgather "${NAME}" "$@"
         ;;
     --recreate)
         if [[ "$(lib_container_state)" != "absent" ]]; then
@@ -561,7 +681,7 @@ case "${1:-}" in
         do_create_container
         ;;
     -h|--help)
-        sed -n '2,113p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+        sed -n '2,115p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
         ;;
     "")
         lib_ensure_running

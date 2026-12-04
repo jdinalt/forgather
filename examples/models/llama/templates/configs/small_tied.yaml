@@ -2,8 +2,8 @@
 
 [config_metadata]
     == super()
-    -- set ns.config_name = "Llama Small"
-    -- set ns.config_description = "A Llama with 28M parameters"
+    -- set ns.config_name = "Llama Small (Tied)"
+    -- set ns.config_description = "A Llama with 28M parameters; embeddings and output-linear are tied."
     -- set ns.model_name = "llama_small"
 
 [model_definition]
@@ -15,7 +15,7 @@
 [model_tokenizer]
 tokenizer: &tokenizer !call:forgather:from_project
     project_dir: "{{ joinpath(ns.forgather_dir, 'examples', 'tokenizers', 'wikitext') }}"
-    config_template: "4k.yaml"
+    config_template: "16k.yaml"
 
 [init_regex_list]
     == super()

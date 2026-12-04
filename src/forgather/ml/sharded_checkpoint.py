@@ -1,5 +1,6 @@
 import gc
 import glob
+import itertools
 import json
 import logging
 import os
@@ -81,11 +82,24 @@ The primary use-case looks something like this:
     # Optionally, change weight dtype
     model_shard.to(dtype=dtype)
 
+    # Record tied-parameter groups BEFORE to_empty() breaks the aliasing,
+    # so they can be re-tied on the real device afterwards.
+    sharing = create_sharing_metadata(model_shard)
+
     # Move model to target device and allocate uninitialized memory for weights.
     model_shard.to_empty(device=device)
 
-    # Load weights from checkpoint into model on device.
+    # Restore the parameter sharing that to_empty() severed.
+    retie_parameters(model_shard, sharing)
+
+    # Load weights from checkpoint into model on device. Loaded tensors are
+    # flagged _is_hf_initialized so the step below leaves them untouched.
     load_checkpoint(checkpoint_dir, model_shard, device)
+
+    # Recompute anything the checkpoint did NOT contain -- chiefly
+    # non-persistent buffers such as RotaryEmbedding.inv_freq (never saved),
+    # plus any genuinely missing parameters. Skips loaded tensors.
+    initialize_missing_weights(model_shard)
 
 
 Basic sharded checkpoint creation:
@@ -258,6 +272,158 @@ def retie_parameters(module, sharing_metadata: List[List[str]]) -> None:
         setattr(sub_module, fqn_atoms[-1], canonical_tensor)
 
 
+def flag_loaded_tensors(module: nn.Module, loaded_keys) -> None:
+    """Mark params/buffers filled by a checkpoint load with
+    ``_is_hf_initialized = True``.
+
+    This drives the HF v5 "initialize only the missing tensors" contract:
+    after the trainer materializes a meta-constructed model and loads the
+    checkpoint, a follow-up ``model.apply(model._init_weights)`` pass
+    initializes only the *unflagged* tensors (e.g. non-persistent RoPE
+    buffers, or params absent from a partial checkpoint) and leaves the
+    loaded weights untouched. ``loaded_keys`` are the state-dict keys that
+    were actually present in the checkpoint.
+    """
+    loaded = set(loaded_keys)
+    for name, tensor in itertools.chain(
+        module.named_parameters(), module.named_buffers()
+    ):
+        if name in loaded:
+            # Attribute set on the underlying tensor; survives the
+            # load (copy_ keeps the Parameter object; assign= rebinds but
+            # we re-flag from the loaded key set either way).
+            tensor._is_hf_initialized = True
+
+
+@torch.no_grad()
+def initialize_missing_weights(module: nn.Module) -> None:
+    """Initialize the tensors a checkpoint load did NOT fill, skipping the
+    ones it did (flagged ``_is_hf_initialized`` by ``flag_loaded_tensors``).
+
+    This is the shared, HF-v5-standard "initialize only the missing
+    tensors" pass used after constructing a model on meta and materializing
+    it: it recomputes non-persistent derived buffers (e.g. RoPE
+    ``inv_freq``) and initializes any params absent from the checkpoint,
+    while leaving loaded weights untouched.
+
+    Preferred path: ``module.apply(module._init_weights)`` — the model's own
+    init, which both forgather models (``DynamicCasualLM._init_weights`` →
+    flag-aware ``init_weights_by_regex`` / ``simple_weight_init``) and pure
+    HF ``PreTrainedModel`` subclasses (their guarded ``_init_weights``)
+    expose. Fallback for modules without an HF-style ``_init_weights`` (e.g.
+    split pipeline-stage modules): ``reset_parameters()`` on any module that
+    still owns a non-persistent buffer.
+
+    Granularity caveat: the gate is per-MODULE, and ``reset_parameters`` /
+    ``simple_weight_init`` are module-wide. A module that co-locates a
+    *loaded* persistent parameter with an *unflagged* (not-in-checkpoint)
+    tensor would have its loaded parameter re-initialized — unless the
+    model's ``_init_weights`` is itself per-tensor flag-aware (HF's is;
+    forgather's ``init_weights_by_regex`` is). Forgather avoids this by
+    keeping derived buffers (RoPE ``inv_freq``) in dedicated buffer-only
+    modules. Keep that pattern for any module on the pipeline fallback path.
+    """
+    init_fn = getattr(module, "_init_weights", None)
+    if callable(init_fn):
+        # HF-style models (forgather + pure HF): apply the model's own
+        # init, but only to modules that still own an unflagged tensor.
+        # Gating here (rather than trusting the model's _init_weights to be
+        # flag-aware) keeps loaded weights safe even for models whose
+        # bundled init code predates the _is_hf_initialized contract — a
+        # fully-loaded module is never re-initialized, while a module with
+        # an unflagged (e.g. non-persistent RoPE) tensor is recomputed.
+        def _init_if_missing(m: nn.Module) -> None:
+            tensors = list(m.parameters(recurse=False)) + list(m.buffers(recurse=False))
+            if tensors and not all(
+                getattr(t, "_is_hf_initialized", False) for t in tensors
+            ):
+                init_fn(m)
+
+        module.apply(_init_if_missing)
+        return
+    # Fallback for modules without an HF-style _init_weights (e.g. split
+    # pipeline-stage modules). Reset only modules that own a non-persistent
+    # buffer — those are excluded from the state_dict, so they're never in a
+    # checkpoint and always need recomputation (e.g. RoPE inv_freq). This is
+    # safe without relying on _is_hf_initialized flagging: it never touches
+    # ordinary (persistent, loaded) parameters.
+    for m in module.modules():
+        if getattr(m, "_non_persistent_buffers_set", None) and hasattr(
+            m, "reset_parameters"
+        ):
+            m.reset_parameters()
+
+
+def _tied_aliases_in_module(module: nn.Module, checkpoint_keys: Set[str]) -> Set[str]:
+    """Return module FQNs whose absence from the checkpoint is explained by weight tying.
+
+    Safetensors cannot represent shared storage, so HF's save deduplicates
+    each tied group down to a single canonical key (e.g. only
+    ``model.embed_tokens.weight`` lands on disk; the tied ``lm_head.weight``
+    is omitted). At load time the in-memory module's ``state_dict`` still
+    lists both names — they alias the same storage — so a strict missing-key
+    check would falsely reject these checkpoints. The returned aliases are
+    safe to ignore for missing-key purposes: ``load_state_dict``'s in-place
+    ``copy_`` of the canonical key updates the shared storage in one shot,
+    and the caller's ``tie_weights()`` step restores sharing if anything
+    (e.g. ``assign=True``) broke it.
+
+    Pipeline-parallel caveat: ``create_sharing_metadata`` groups by
+    ``id()`` within the passed ``module`` only. When the caller iterates
+    pipeline stage sub-modules separately (as ``checkpoint_manager`` does),
+    a tied group whose two sides live on different stages is invisible to
+    each per-stage call — the missing side would still be reported as a
+    genuine missing key. This isn't reachable from current workflows
+    (Forgather-native pipeline saves preserve both names in the
+    checkpoint), but if an HF-deduped checkpoint is ever loaded into a
+    pipeline-split model, consult ``shard_index["metadata"]["param_sharing"]``
+    (already populated by ``make_shard_index``) for the global view.
+    """
+    sharing_metadata = create_sharing_metadata(module)
+    aliases: Set[str] = set()
+    for group in sharing_metadata:
+        if any(k in checkpoint_keys for k in group):
+            aliases.update(k for k in group if k not in checkpoint_keys)
+    return aliases
+
+
+def _synthesize_tied_aliases(
+    module: nn.Module,
+    state_dict: Dict[str, Tensor],
+    sharing_metadata: Optional[List[List[str]]] = None,
+) -> None:
+    """In-place: add missing tied aliases to ``state_dict`` pointing at the canonical tensor.
+
+    Mirrors HF safetensors load semantics: when a tied group has one
+    canonical member present in the checkpoint and other members missing,
+    aliasing the missing names to the same tensor lets a downstream
+    ``module.load_state_dict(strict=True)`` succeed.
+
+    With ``assign=True`` the resulting Parameters wrap the same underlying
+    storage (data_ptr matches) but are no longer ``is``-identical; callers
+    that care about identity (e.g. before re-saving) must invoke
+    ``module.tie_weights()`` afterward. The built-in trainer's
+    ``_load_model_from_checkpoint`` does this; non-trainer callers that
+    use ``assign=True`` (``model_conversion/finalize.py``,
+    ``tools/update_model/update.py``) should also call it before saving.
+
+    ``sharing_metadata`` may be passed in to avoid re-walking the module
+    when the caller has already computed it.
+    """
+    if sharing_metadata is None:
+        sharing_metadata = create_sharing_metadata(module)
+    if not sharing_metadata:
+        return
+    for group in sharing_metadata:
+        present = [k for k in group if k in state_dict]
+        if not present:
+            continue
+        tensor = state_dict[present[0]]
+        for k in group:
+            if k not in state_dict:
+                state_dict[k] = tensor
+
+
 def index_file_name(safetensors: bool) -> str:
     """
     Get the canonical name for the weight index file, which depends on if
@@ -366,14 +532,25 @@ def _make_shard_dictionaries(
     a map of file_name -> state_dict which only includes the weights
     actually in 'module'
 
+    Weight order within each shard follows the input ``state_dict``'s
+    iteration order (which is module-traversal order for an
+    ``nn.Module.state_dict()``). Iterating ``state_dict`` directly —
+    rather than the set returned by ``_intersect_weight_map`` — is
+    load-bearing for DiLoCo, which keys its outer-optimizer momentum
+    state by integer slot in ``_param_list``: a save-time order that
+    disagrees with the load-time order silently misaligns slots and
+    crashes the first ``optimizer.step()`` after restart (see #44 /
+    #45 for the trace).
+
     returns Dict[file_name: str, Dict[weight_name: str, weight: Tensor]]
     """
 
-    intersection = _intersect_weight_map(weight_map, state_dict)
+    weight_map_keys = set(weight_map.keys())
     file_map = {}
-    for weight_name in intersection:
+    for weight_name, weight in state_dict.items():
+        if weight_name not in weight_map_keys:
+            continue
         file_name = weight_map[weight_name]
-        weight = state_dict[weight_name]
 
         if file_name not in file_map:
             file_map[file_name] = {}
@@ -624,8 +801,11 @@ def load_checkpoint(
     if checkpoint_meta.is_index:
         shard_index = load_shard_index(model_dir, checkpoint_meta.file_name)
         if module is not None and _maybe_install_torchao_quantization(
-            model_dir, module, shard_index=shard_index,
-            safetensors=checkpoint_meta.safetensors, device=device,
+            model_dir,
+            module,
+            shard_index=shard_index,
+            safetensors=checkpoint_meta.safetensors,
+            device=device,
         ):
             # Quantized weights are tensor subclasses; ``Tensor.copy_``
             # between two quantized subclasses fails with a metadata
@@ -671,9 +851,16 @@ def load_checkpoint(
         if str(target) != str(device):
             state_dict = {k: v.to(target) for k, v in state_dict.items()}
 
+    # HF safetensors deduplicates tied weights on save: only one canonical
+    # name per tied group lands in the file. Without this synthesis,
+    # strict-mode load_state_dict would reject the checkpoint for missing
+    # aliases like lm_head.weight on tied-embedding models (e.g. Gemma3).
+    _synthesize_tied_aliases(module, state_dict)
+
     # TODO: Properly handle strict, in this case?
     # We wish to ensure that all model weights were loaded, but ignore any other weights, like we do in load_sharded_checkpoint()
     module.load_state_dict(state_dict, strict=strict, assign=assign)
+    flag_loaded_tensors(module, state_dict.keys())
     return None
 
 
@@ -726,7 +913,10 @@ def _maybe_install_torchao_quantization(
     if base_config is None:
         if state_dict is None and shard_index is not None:
             state_dict = _peek_first_shard(
-                model_dir, shard_index, safetensors=safetensors, device=device,
+                model_dir,
+                shard_index,
+                safetensors=safetensors,
+                device=device,
             )
         if state_dict is not None:
             base_config = detect_torchao_quantization(state_dict=state_dict)
@@ -856,7 +1046,14 @@ def load_sharded_checkpoint(
         # Module mode: load into module (existing behavior)
         intersection = _intersect_weight_map(weight_map, module.state_dict())
 
-        all_module_keys = set(module.state_dict().keys())
+        # HF safetensors deduplicates tied weights on save (e.g. only
+        # model.embed_tokens.weight is stored; lm_head.weight is omitted).
+        # Treat the missing aliases as already-covered: the in-place copy_
+        # of the canonical tensor updates the shared storage they reference,
+        # and the caller's tie_weights() step restores sharing afterward.
+        tied_aliases = _tied_aliases_in_module(module, set(weight_map.keys()))
+
+        all_module_keys = set(module.state_dict().keys()) - tied_aliases
         missing_keys = all_module_keys - intersection
         if strict and len(missing_keys):
             raise Exception(
@@ -890,6 +1087,11 @@ def load_sharded_checkpoint(
             state_dict = None
             gc.collect()
 
+        # Flag everything this module loaded once, after all its shards
+        # (``intersection`` is the module's full loaded-key set), rather than
+        # re-scanning the whole module per shard.
+        flag_loaded_tensors(module, intersection)
+
         if len(all_module_keys):
             msg = f"The following keys were not found in the shards {all_module_keys}"
             if strict:
@@ -899,13 +1101,15 @@ def load_sharded_checkpoint(
 
         return all_module_keys
 
-    # Dict mode: accumulate tensors into a dict and return
+    # Dict mode: accumulate tensors into a dict and return.
+    # Shard files are iterated in sorted order so the returned dict's
+    # key order is deterministic across runs (otherwise a multi-shard
+    # checkpoint would expose hash-order cross-shard, mirroring the
+    # write-side bug fixed by #44 on the per-shard level).
     target_keys = keys if keys is not None else set(weight_map.keys())
     loadable_keys = target_keys.intersection(set(weight_map.keys()))
 
-    shard_files = set()
-    for weight_name in loadable_keys:
-        shard_files.add(weight_map[weight_name])
+    shard_files = sorted({weight_map[name] for name in loadable_keys})
 
     result: Dict[str, Tensor] = {}
     for shard_file_name in shard_files:
@@ -986,12 +1190,30 @@ def validate_checkpoint(checkpoint_path: str) -> bool:
     )
 
     if not has_checkpoint:
+        # A checkpoint with no model weights is valid ONLY when it is
+        # explicitly marked model-less (the model-weights-external case, e.g.
+        # DiLoCo: the parameter server owns the weights, so the worker
+        # checkpoints only optimizer / scheduler / trainer / RNG). The marker
+        # is written by the CheckpointManager when "model" is excluded. A
+        # checkpoint missing model files WITHOUT the marker is a partial /
+        # corrupt normal checkpoint and stays invalid, so discovery falls back
+        # to an older complete one. See TrainingArguments.checkpoint_components.
+        if os.path.exists(os.path.join(checkpoint_path, MODEL_EXCLUDED_MARKER)):
+            return True
         return False
 
     return True
 
 
 CHECKPOINT_MANIFEST_FILENAME = "checkpoint_manifest.json"
+
+#: Sentinel file marking a checkpoint that intentionally carries no model
+#: weights (model weights are supplied by an external authority, e.g. a DiLoCo
+#: parameter server). Written by the CheckpointManager when "model" is
+#: excluded from the active state components; consulted by validate_checkpoint
+#: so such a checkpoint is still discoverable for resume while a model-less
+#: *normal* checkpoint (missing weights, no marker) remains invalid.
+MODEL_EXCLUDED_MARKER = ".forgather_no_model_weights"
 
 
 def _get_checkpoint_timestamp(checkpoint_path: str) -> float:

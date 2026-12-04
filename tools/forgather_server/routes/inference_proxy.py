@@ -40,14 +40,16 @@ from __future__ import annotations
 import logging
 import time
 from threading import Lock
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel
 
-from .. import job_records
+from .. import auth as auth_mod
+from .. import cluster_inference_inventory, inference_server_registry, job_records
 
 log = logging.getLogger("forgather_server.inference_proxy")
 
@@ -59,7 +61,29 @@ router = APIRouter(tags=["inference-proxy"])
 _TIMEOUT = httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
 
 
-def _verify_for(target: str) -> object:
+def _same_inference_base(a: str, b: str) -> bool:
+    """True if two base URLs address the same upstream (scheme+host+port+path).
+
+    Used to confirm that an entry-bound credential / TLS posture is only
+    applied when the request actually targets that entry's own server —
+    never when ``X-Inference-Server-Id`` names entry A but ``base`` points
+    elsewhere. Tolerates trailing-slash and host-case differences.
+    """
+    try:
+        pa, pb = urlparse((a or "").rstrip("/")), urlparse((b or "").rstrip("/"))
+    except ValueError:
+        return False
+    return (pa.scheme, (pa.hostname or "").lower(), pa.port, pa.path) == (
+        pb.scheme,
+        (pb.hostname or "").lower(),
+        pb.port,
+        pb.path,
+    )
+
+
+def _verify_for(
+    target: str, base: Optional[str] = None, request: Optional[Request] = None
+) -> object:
     """Pick ``verify=`` for an upstream URL.
 
     When the inference server runs with TLS (auto-on from the shared
@@ -68,13 +92,34 @@ def _verify_for(target: str) -> object:
     system trust store and rejects our self-signed certs with
     ``CERTIFICATE_VERIFY_FAILED``. For plain ``http://`` upstreams we
     short-circuit to ``True`` (no-op).
+
+    When a request carries ``X-Inference-Server-Id``, the ``verify_tls``
+    flag is taken from *that* registry entry (entry-bound, consistent with
+    the token resolution in ``_auth_headers_for``) so two entries sharing a
+    base_url stay independent. Otherwise it falls back to a URL-based
+    lookup. A ``verify_tls=False`` entry returns ``False`` — chain
+    validation off, the upstream cert trusted on the operator's say-so
+    (SSH-tunneled remotes whose cert doesn't match the tunnel hostname).
     """
+    skip_verify = False
+    server_id = request.headers.get(_SERVER_ID_HEADER) if request is not None else None
+    if server_id:
+        entry = inference_server_registry.find_by_id(server_id)
+        # Only honor the entry's posture when it actually addresses this
+        # target; a mismatched id falls through to verification ON (safe).
+        if entry is not None and _same_inference_base(base or "", entry.base_url):
+            skip_verify = not entry.verify_tls
+    elif base is not None and not inference_server_registry.find_verify_tls(base):
+        skip_verify = True
+    if skip_verify:
+        return False
     try:
         from forgather.tls import httpx_verify_for_url
 
         return httpx_verify_for_url(target)
     except ImportError:
         return True
+
 
 # Completion responses can be large. Use a small chunk size so tokens
 # reach the browser promptly rather than sitting in an HTTP buffer.
@@ -101,10 +146,6 @@ def _validate_base(base: str) -> str:
     via training-job submission — an "SSRF guard" on top of that adds
     friction without security. Pass ``--lock-inference-proxy`` to the
     server to switch to strict-localhost-only mode.
-
-    Rejections are 403s tagged with ``X-Forgather-Proxy-Refused: 1``
-    so the webui renders them inline instead of treating them as
-    session-expired.
     """
     try:
         parsed = urlparse(base)
@@ -114,14 +155,9 @@ def _validate_base(base: str) -> str:
         raise HTTPException(
             status_code=400,
             detail=f"unsupported scheme: {parsed.scheme!r}",
-            headers={"X-Forgather-Proxy-Refused": "1"},
         )
     if not parsed.netloc:
-        raise HTTPException(
-            status_code=400,
-            detail="missing host",
-            headers={"X-Forgather-Proxy-Refused": "1"},
-        )
+        raise HTTPException(status_code=400, detail="missing host")
 
     if LOCK_TO_LOCALHOST:
         # Lowercased for case-insensitive match. parsed.hostname strips
@@ -136,7 +172,6 @@ def _validate_base(base: str) -> str:
                     "without --lock-inference-proxy to allow remote "
                     "upstreams."
                 ),
-                headers={"X-Forgather-Proxy-Refused": "1"},
             )
 
     return base.rstrip("/")
@@ -188,24 +223,44 @@ def _build_token_index() -> Dict[tuple, Optional[str]]:
 def _token_for(base: str) -> Optional[str]:
     """Look up the bearer token of the inference job listening on ``base``.
 
-    Returns ``None`` when no JobRecord matches (user pointed the proxy at
-    something we didn't spawn) or when the matching record was started
-    with ``--no-auth`` (auth_token is None on that record).
+    Two-tier lookup:
+
+      1. **Local loopback fast path** — when ``base`` is a localhost
+         URL, scan this peer's JobRecords. Cheap, cached, and the only
+         path needed on single-node setups.
+      2. **Master inventory** — for off-host URLs, consult the cluster
+         inference inventory. This path only finds a token on the
+         master node (which holds the aggregated snapshot); non-master
+         peers return ``None`` and rely on the webui to pass the token
+         via the ``X-Inference-Auth-Token`` header (the picker has it,
+         since :class:`ClusterInferenceServerModel` includes the
+         token). Future work could add a non-master pull loop so the
+         proxy auto-attaches on every node, but the current shape
+         matches today's local-jobs behavior and keeps the surface
+         narrow.
+
+    The ``X-Inference-Auth-Token`` header takes precedence over both —
+    see :func:`_auth_headers_for`.
     """
     try:
         parsed = urlparse(base)
     except Exception:
         return None
-    host = (parsed.hostname or "").lower()
-    if host not in _LOCALHOST_HOSTS or parsed.port is None:
+    if parsed.port is None:
         return None
-    now = time.monotonic()
-    global _token_cache, _token_cache_built_at
-    with _token_cache_lock:
-        if now - _token_cache_built_at > _TOKEN_CACHE_TTL_S:
-            _token_cache = _build_token_index()
-            _token_cache_built_at = now
-        return _token_cache.get((host, parsed.port))
+    host = (parsed.hostname or "").lower()
+    if host in _LOCALHOST_HOSTS:
+        now = time.monotonic()
+        global _token_cache, _token_cache_built_at
+        with _token_cache_lock:
+            if now - _token_cache_built_at > _TOKEN_CACHE_TTL_S:
+                _token_cache = _build_token_index()
+                _token_cache_built_at = now
+            return _token_cache.get((host, parsed.port))
+    # Off-host: consult the cluster inventory. On master nodes this
+    # has the full picture; on non-master nodes it's empty and the
+    # caller must rely on the ``X-Inference-Auth-Token`` header.
+    return cluster_inference_inventory.master_inventory.token_for_url(base)
 
 
 def _root_of(base: str) -> str:
@@ -227,6 +282,14 @@ def _root_of(base: str) -> str:
 # not leak past the proxy.
 _TOKEN_OVERRIDE_HEADER = "x-inference-auth-token"
 
+# Header naming the exact user-registry entry the webui selected. When
+# present, the proxy attaches *that entry's* token (or none) and does NOT
+# fall back to URL-based lookup — see _auth_headers_for. This keeps the
+# token server-side (the browser only holds the id) while letting two
+# entries for the same base_url carry independent auth, and makes the UI's
+# auth indicator authoritative. See issue #158.
+_SERVER_ID_HEADER = "x-inference-server-id"
+
 # Tag we attach to upstream auth failures so the webui's global 401
 # handler can distinguish "upstream rejected the inference token" from
 # "your forgather-server session expired." Without this, a wrong
@@ -236,7 +299,13 @@ _UPSTREAM_AUTH_FAILED_HEADER = "x-upstream-auth-failed"
 
 def _upstream_auth_headers(status: int) -> Dict[str, str]:
     """Tag 401/403 from upstream so clients can distinguish from a
-    same-origin session 401. Empty dict on success / non-auth errors."""
+    same-origin session 401. Empty dict on success / non-auth errors.
+
+    The 403 case is harmless overhead now that the webui no longer
+    treats 403 as a reauth signal (see ``webui/src/auth.ts``); kept
+    for symmetry in case a future client wants to reuse this header
+    for upstream-403 detection.
+    """
     if status in (401, 403):
         return {_UPSTREAM_AUTH_FAILED_HEADER: "1"}
     return {}
@@ -245,19 +314,56 @@ def _upstream_auth_headers(status: int) -> Dict[str, str]:
 def _auth_headers_for(base: str, request: Optional[Request] = None) -> Dict[str, str]:
     """Build the upstream auth header dict.
 
-    Precedence: explicit ``X-Inference-Auth-Token`` from the caller
-    (used by the webui's Server-URL panel and any CLI client that
-    knows the token), then fall back to JobRecord auto-lookup. Empty
-    when neither path produces a token (no record matches and the
-    caller didn't pass one — typical for a server running --no-auth).
+    Precedence:
+      1. explicit ``X-Inference-Auth-Token`` from the caller (the token
+         itself — used by the cluster picker and CLI clients that hold it);
+      2. ``X-Inference-Server-Id`` — entry-bound: attach exactly that
+         registry entry's token (or none), with NO URL fallback, so two
+         entries sharing a base_url stay independent and a "no auth" entry
+         never inherits another entry's token (issue #158);
+      3. JobRecord / cluster auto-lookup by URL (locally-spawned + cluster
+         servers that weren't named by id);
+      4. user-registry lookup by exact URL (a raw URL the user typed);
+      5. empty (server is running --no-auth).
     """
     if request is not None:
         override = request.headers.get(_TOKEN_OVERRIDE_HEADER)
         if override:
             return {"authorization": f"Bearer {override}"}
+        server_id = request.headers.get(_SERVER_ID_HEADER)
+        if server_id:
+            entry = inference_server_registry.find_by_id(server_id)
+            # Attach the entry's token ONLY when the request actually targets
+            # that entry's own server. A mismatched base (id names entry A but
+            # base points to host B) must never forward A's token to B — that
+            # is the very token-misdelivery this binding exists to prevent.
+            if (
+                entry is not None
+                and entry.auth_token
+                and _same_inference_base(base, entry.base_url)
+            ):
+                return {"authorization": f"Bearer {entry.auth_token}"}
+            if (
+                entry is not None
+                and entry.auth_token
+                and not _same_inference_base(base, entry.base_url)
+            ):
+                log.warning(
+                    "refusing to attach entry %s token: request base %r does "
+                    "not match entry base_url %r",
+                    server_id,
+                    base,
+                    entry.base_url,
+                )
+            # No token: selected entry has none, was removed, or the base
+            # doesn't match it. Authoritative — never guess from the URL.
+            return {}
     token = _token_for(base)
     if token:
         return {"authorization": f"Bearer {token}"}
+    saved = inference_server_registry.find_token(base)
+    if saved:
+        return {"authorization": f"Bearer {saved}"}
     return {}
 
 
@@ -276,7 +382,9 @@ async def proxy_health(base: str, request: Request) -> JSONResponse:
     """
     target = _root_of(_validate_base(base)) + "/health"
     headers = _auth_headers_for(base, request)
-    async with httpx.AsyncClient(timeout=_TIMEOUT, verify=_verify_for(target)) as client:
+    async with httpx.AsyncClient(
+        timeout=_TIMEOUT, verify=_verify_for(target, base=base, request=request)
+    ) as client:
         try:
             r = await client.get(target, headers=headers or None)
         except httpx.RequestError as e:
@@ -293,7 +401,9 @@ async def proxy_models(base: str, request: Request) -> JSONResponse:
     """Forward GET ``<base>/models``."""
     target = _validate_base(base) + "/models"
     headers = _auth_headers_for(base, request)
-    async with httpx.AsyncClient(timeout=_TIMEOUT, verify=_verify_for(target)) as client:
+    async with httpx.AsyncClient(
+        timeout=_TIMEOUT, verify=_verify_for(target, base=base, request=request)
+    ) as client:
         try:
             r = await client.get(target, headers=headers or None)
         except httpx.RequestError as e:
@@ -322,7 +432,7 @@ async def _proxy_streaming_post(
     target = _validate_base(base) + upstream_path
     body = await request.body()
 
-    client = httpx.AsyncClient(timeout=_TIMEOUT, verify=_verify_for(target))
+    client = httpx.AsyncClient(timeout=_TIMEOUT, verify=_verify_for(target, base=base, request=request))
     # Send our own Content-Type; drop hop-by-hop and origin headers that
     # would confuse the upstream or reflect browser trust scope. We also
     # drop the user's Authorization (if any) and re-add a per-job token
@@ -403,7 +513,9 @@ async def proxy_tokenize(base: str, request: Request) -> JSONResponse:
     body = await request.body()
     upstream_headers = {"content-type": "application/json"}
     upstream_headers.update(_auth_headers_for(base, request))
-    async with httpx.AsyncClient(timeout=_TIMEOUT, verify=_verify_for(target)) as client:
+    async with httpx.AsyncClient(
+        timeout=_TIMEOUT, verify=_verify_for(target, base=base, request=request)
+    ) as client:
         try:
             r = await client.post(target, content=body, headers=upstream_headers)
         except httpx.RequestError as e:
@@ -413,6 +525,174 @@ async def proxy_tokenize(base: str, request: Request) -> JSONResponse:
         content=_safe_json(r),
         headers=_upstream_auth_headers(r.status_code),
     )
+
+
+@router.post("/inference/detokenize")
+async def proxy_detokenize(base: str, request: Request) -> JSONResponse:
+    """Forward POST ``<base-root>/detokenize`` (vLLM-compatible).
+
+    Used by the chat panel's "To completion" button to recover a
+    byte-accurate rendered prompt against vLLM, whose /tokenize does
+    not include the rendered text. Webui calls /tokenize to get token
+    ids, then /detokenize to turn those back into a string. Same
+    /v1-stripping rule as /tokenize.
+    """
+    target = _root_of(_validate_base(base)) + "/detokenize"
+    body = await request.body()
+    upstream_headers = {"content-type": "application/json"}
+    upstream_headers.update(_auth_headers_for(base, request))
+    async with httpx.AsyncClient(
+        timeout=_TIMEOUT, verify=_verify_for(target, base=base, request=request)
+    ) as client:
+        try:
+            r = await client.post(target, content=body, headers=upstream_headers)
+        except httpx.RequestError as e:
+            raise HTTPException(status_code=502, detail=f"{type(e).__name__}: {e}")
+    return JSONResponse(
+        status_code=r.status_code,
+        content=_safe_json(r),
+        headers=_upstream_auth_headers(r.status_code),
+    )
+
+
+# ---------------------------------------------------------------------------
+# User-added inference-server registry
+#
+# The Inference → Model picker lists *spawned* and *cluster* inference jobs,
+# but operators often also dial external OpenAI-compatible servers (vLLM, a
+# teammate's box, an external provider) that aren't in any cluster
+# inventory. This small registry mirrors the dataset_server one: a JSON-
+# persisted list of (label, base_url, auth_token, verify_tls) entries the
+# webui can CRUD via these routes. Token resolution wires into the proxy's
+# existing chain — see ``_auth_headers_for``.
+#
+# Intentionally node-local: entries do NOT aggregate across cluster peers,
+# unlike the dataset_server registry which feeds into the cluster dataset
+# inventory. Hence no ``_wake_cluster_inventory()`` calls on mutation — the
+# inference cluster inventory only tracks spawned jobs, not external URLs
+# any one operator has bookmarked on their own node.
+# ---------------------------------------------------------------------------
+
+
+class UserEntryModel(BaseModel):
+    id: str
+    label: str
+    base_url: str
+    has_auth_token: bool
+    # ``False`` means outbound calls to this URL skip TLS chain +
+    # hostname validation. Default ``True`` (secure-by-default).
+    verify_tls: bool = True
+
+
+class AddUserEntryRequest(BaseModel):
+    label: str = ""
+    base_url: str
+    auth_token: str = ""
+    # Operator-asserted "I trust this channel for other reasons" —
+    # used for SSH-tunneled or otherwise out-of-band-secured
+    # upstreams whose cert won't validate against the local CA.
+    verify_tls: bool = True
+
+
+@router.get("/inference-servers/user", response_model=List[UserEntryModel])
+def list_user_entries():
+    return [
+        UserEntryModel(
+            id=e.id,
+            label=e.label,
+            base_url=e.base_url,
+            has_auth_token=bool(e.auth_token),
+            verify_tls=e.verify_tls,
+        )
+        for e in inference_server_registry.list_entries()
+    ]
+
+
+@router.post("/inference-servers/user", response_model=UserEntryModel)
+def add_user_entry(req: AddUserEntryRequest):
+    """Add an external inference-server URL to this node's user registry.
+
+    **Pure database operation** — this handler validates only the URL
+    format and persists the entry. It does NOT probe the target. The
+    operator validates with the Server-URL panel's "Test" button after
+    the fact.
+    """
+    base_url = (req.base_url or "").strip()
+    if not base_url:
+        raise HTTPException(status_code=400, detail="base_url is required")
+    try:
+        parsed = urlparse(base_url)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"bad base_url: {e}")
+    if parsed.scheme not in ("http", "https"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"unsupported scheme: {parsed.scheme!r}",
+        )
+    if not parsed.netloc:
+        raise HTTPException(status_code=400, detail="bad base_url: missing host")
+    try:
+        entry = inference_server_registry.add_entry(
+            label=req.label,
+            base_url=base_url,
+            auth_token=(req.auth_token or "").strip(),
+            verify_tls=bool(req.verify_tls),
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return UserEntryModel(
+        id=entry.id,
+        label=entry.label,
+        base_url=entry.base_url,
+        has_auth_token=bool(entry.auth_token),
+        verify_tls=entry.verify_tls,
+    )
+
+
+@router.delete("/inference-servers/user/{entry_id}")
+def delete_user_entry(entry_id: str):
+    removed = inference_server_registry.remove_entry(entry_id)
+    if removed is None:
+        raise HTTPException(status_code=404, detail=f"no entry: {entry_id}")
+    return {"removed": removed.id}
+
+
+class UserEntryTokenResponse(BaseModel):
+    """Raw bearer token for a user-added inference-server registry entry.
+
+    The point of this endpoint is to let the operator lift the token
+    out for use by external clients (curl, opencode, OpenAI SDKs, etc.)
+    without dropping into the on-disk registry file by hand. The
+    listing endpoint deliberately reports ``has_auth_token`` only;
+    callers that actually need the secret must hit this dedicated
+    route, which mirrors the dataset-server's ``/bundle`` shape and
+    its demo-mode gate.
+    """
+
+    auth_token: str
+
+
+@router.get(
+    "/inference-servers/user/{entry_id}/token",
+    response_model=UserEntryTokenResponse,
+)
+def get_user_entry_token(entry_id: str):
+    """Reveal the stored bearer token for a user-added entry.
+
+    Refused in demo mode: the response body is the bare token, which
+    ``redact_sensitive_in_demo`` doesn't catch (the key is
+    ``auth_token`` but the field carries the raw secret), so the
+    only correct demo behaviour is to refuse the endpoint entirely.
+    """
+    if auth_mod.demo_mode_enabled():
+        raise HTTPException(
+            status_code=403,
+            detail="token reveal is disabled in read-only demo mode",
+        )
+    for e in inference_server_registry.list_entries():
+        if e.id == entry_id:
+            return UserEntryTokenResponse(auth_token=e.auth_token or "")
+    raise HTTPException(status_code=404, detail=f"no entry: {entry_id}")
 
 
 def _safe_json(r: httpx.Response) -> Dict[str, Any]:

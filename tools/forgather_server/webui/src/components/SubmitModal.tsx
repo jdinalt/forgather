@@ -1,13 +1,24 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import {
+  CSSProperties,
+  Dispatch,
+  SetStateAction,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
 import {
   api,
   ClusterJobSubmitRequest,
   ClusterMembersResponse,
   ConfigInfo,
+  DiLoCoInfo,
+  DiLoCoServer,
+  EnqueueRequest,
   ProjectInfo,
 } from "../api";
 import { useDatasetSource } from "../dataset-source";
+import { persistGet, persistSet } from "../persist";
 import { AutoWatchTtyToggle } from "./AutoWatchTtyToggle";
 import {
   coerceArgs,
@@ -84,6 +95,12 @@ export function SubmitModal({ project, config, onClose, onSubmitted }: Props) {
   const [values, setValues] = useState<Record<string, string>>({});
   const [requestedGpus, setRequestedGpus] = useState<number>(1);
   const [gpusTouched, setGpusTouched] = useState<boolean>(false);
+  // Optional override for torchrun's --nproc-per-node, sent through
+  // job_params.nproc. Empty string = use the config's nproc_per_node
+  // (with the launcher's "gpu"->1 fallback when 0 GPUs are reserved).
+  // Free-form text so operators can type "4" or "auto" / "cpu" /
+  // "gpu" -- torchrun accepts all three sentinels.
+  const [nprocOverride, setNprocOverride] = useState<string>("");
   const [priority, setPriority] = useState<number>(0);
   // Track whether we've already seeded the form from the cache so we
   // don't overwrite edits the user has already made.
@@ -94,6 +111,220 @@ export function SubmitModal({ project, config, onClose, onSubmitted }: Props) {
   // submit takes the regular single-node path.
   const [mnState, setMnState] = useState<MultiNodePanelState>(emptyMultiNodeState);
   const [mnSeeded, setMnSeeded] = useState<boolean>(false);
+
+  // DiLoCo opt-in: when the operator picks a server from the radio
+  // group, this worker joins it. ``selectedDiLoCoBase`` is the chosen
+  // server's base_url ("" means "None — don't join"). The dependent
+  // fields are only consulted when a non-empty base is selected.
+  //
+  // Persisted to localStorage per (project, config) so a second worker
+  // submitted from the same modal slot retains the prior DiLoCo
+  // selection — multi-worker setups otherwise required the operator
+  // to re-check the box for every worker, which was easy to forget.
+  // ``worker_id`` is intentionally NOT persisted (would cause server-
+  // side duplicate-id collisions on the second submit); the rest are.
+  const dilocoStorageKey =
+    `forgather-submit-diloco/${project.project_dir}/${config.name}`;
+  const dilocoServersQ = useQuery({
+    queryKey: ["diloco", "servers"],
+    queryFn: api.listDiLoCoServers,
+    // Refresh every 10s so a server that just came up shows up here
+    // without forcing the operator to reopen the modal.
+    refetchInterval: 10_000,
+  });
+  // Track when persisted state existed but couldn't be restored, so we
+  // can surface a warning instead of silently reverting to defaults
+  // (which was the failure mode that made operators submit "vanilla
+  // finetune" jobs thinking they were still configured for DiLoCo).
+  //
+  // The parser returns both the value AND the optional error so we
+  // don't have to call setState inside useMemo (which would trigger
+  // React's "Cannot update a component while rendering" warning).
+  // ``error`` is null on the happy path; the matching useEffect
+  // below lifts it into component state.
+  const persistedDiLoCoParse = useMemo<{
+    value: DiLoCoPersisted;
+    error: string | null;
+  }>(() => {
+    const raw = persistGet(dilocoStorageKey);
+    if (!raw) return { value: DEFAULT_DILOCO_PERSISTED, error: null };
+    try {
+      return {
+        value: {
+          ...DEFAULT_DILOCO_PERSISTED,
+          ...(JSON.parse(raw) as Partial<DiLoCoPersisted>),
+        },
+        error: null,
+      };
+    } catch (err) {
+      return {
+        value: DEFAULT_DILOCO_PERSISTED,
+        error: `Saved DiLoCo settings for this config couldn't be parsed (${
+          (err as Error).message
+        }). Re-pick the server below.`,
+      };
+    }
+  }, [dilocoStorageKey]);
+  const persistedDiLoCo = persistedDiLoCoParse.value;
+  const [dilocoPersistError, setDilocoPersistError] = useState<string | null>(
+    null,
+  );
+  useEffect(() => {
+    if (persistedDiLoCoParse.error) {
+      setDilocoPersistError(persistedDiLoCoParse.error);
+    }
+  }, [persistedDiLoCoParse.error]);
+  const [selectedDiLoCoBase, setSelectedDiLoCoBase] = useState<string>(
+    persistedDiLoCo.base,
+  );
+  // sync_every / num_fragments / dylu / bf16_comm are server-authoritative
+  // (the worker reads them from /info); they have no form state here. Only
+  // client-local knobs remain. Strings (free form) so empty == "use config
+  // / env default"; coerced on submit.
+  const [diHeartbeat, setDiHeartbeat] = useState<string>(
+    persistedDiLoCo.heartbeatInterval,
+  );
+  // Launch topology (issue #154) is no longer an operator choice. The sync
+  // backend (http / shared_memory / collective) is declared on the param
+  // server and read from /info; ``diCollective`` is derived from it below
+  // (once /info resolves) rather than picked here, so the operator can't
+  // select a topology the scheduler would reject. Single-host only, so it's
+  // ignored on the cluster-fanout path.
+  // Collective: the replica count (one torchrun job of N replicas = nproc = GPU
+  // reservation). Only used when the server declares the collective backend.
+  const [diReplicate, setDiReplicate] = useState<number>(2);
+  // Multi-node + DiLoCo composition: the bundle becomes one DiLoCo
+  // worker group, all ranks sharing this base worker_id (the PP
+  // callback appends ``_pp<rank>`` itself). Empty == let the master
+  // auto-mint a memorable name. Not persisted because reusing a base
+  // across runs would collide with the prior group's checkpoint.
+  // Only consulted when ``useClusterFanout`` is true; the picker
+  // hides the input in non-cluster mode (the worker pool covers
+  // that path).
+  const [composeWorkerIdBase, setComposeWorkerIdBase] = useState<string>("");
+  // Worker pool (batch submit). A DiLoCo run is often N identical workers
+  // differing only by worker_id, so instead of a single worker_id field we
+  // maintain a pool: stopped workers the server knows about (toggled on to
+  // resume from their checkpoint) plus freshly-added new names. On Submit one
+  // job is spawned per pool member. Empty pool == one auto-named worker (the
+  // pre-pool behavior). Per-submit only — not persisted, since reusing a
+  // worker_id collides with the prior worker's registration.
+  //
+  // Stopped workers default to ON: they're usually stopped because the server
+  // was restarted, and the normal intent is to bring every one back. So we
+  // track the *exceptions* — the base worker-ids the operator toggled OFF —
+  // rather than the enabled set; this also sidesteps async-roster seeding (a
+  // worker is enabled the instant it appears unless explicitly disabled).
+  // ``newWorkers`` is the ordered list of added/generated names.
+  const [disabledStopped, setDisabledStopped] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [newWorkers, setNewWorkers] = useState<string[]>([]);
+  // Switching servers (or to "None") invalidates the pool — the ids belong to
+  // a specific server's roster — so reset it.
+  useEffect(() => {
+    setDisabledStopped(new Set());
+    setNewWorkers([]);
+  }, [selectedDiLoCoBase]);
+  // Roster of workers the selected server has ever seen (issue #103). Lifted
+  // here (not in the picker) because Submit needs to know which stopped
+  // workers are toggled on to spawn them.
+  const knownWorkersQ = useQuery({
+    queryKey: ["diloco", "known-workers", selectedDiLoCoBase],
+    queryFn: () => api.diLoCoKnownWorkers(selectedDiLoCoBase),
+    enabled: !!selectedDiLoCoBase,
+    staleTime: 10_000,
+  });
+  const resumableWorkers = useMemo(() => {
+    // Dedupe to the base worker-id the operator actually passes as
+    // --diloco-worker-id; pipeline ranks register as ``<base>_pp<N>`` and
+    // share one local output_dir, so the base is the resumable identity.
+    const seen = new Map<string, string | null | undefined>();
+    for (const w of knownWorkersQ.data?.workers ?? []) {
+      if (w.running) continue;
+      const base = w.worker_id.replace(/_pp\d+$/, "");
+      if (!seen.has(base)) seen.set(base, w.output_dir);
+    }
+    return [...seen.entries()].map(([name, output_dir]) => ({
+      name,
+      output_dir,
+    }));
+  }, [knownWorkersQ.data]);
+  // The concrete set of worker_ids Submit will spawn: enabled stopped
+  // workers + every new worker, deduped, original order preserved.
+  const poolWorkerIds = useMemo(() => {
+    const ids: string[] = [];
+    for (const w of resumableWorkers) {
+      if (!disabledStopped.has(w.name)) ids.push(w.name);
+    }
+    for (const n of newWorkers) ids.push(n);
+    return [...new Set(ids)];
+  }, [resumableWorkers, disabledStopped, newWorkers]);
+  useEffect(() => {
+    const cur: DiLoCoPersisted = {
+      base: selectedDiLoCoBase,
+      heartbeatInterval: diHeartbeat,
+    };
+    persistSet(dilocoStorageKey, JSON.stringify(cur));
+  }, [dilocoStorageKey, selectedDiLoCoBase, diHeartbeat]);
+  // If the persisted base isn't currently in the server list (server
+  // went offline, was renamed, etc.) fall back to "None" AND surface a
+  // warning. The silent fallback was the failure mode that produced
+  // "vanilla finetune that the operator thought was DiLoCo" — the
+  // warning makes the desync visible so the operator can re-pick.
+  useEffect(() => {
+    if (!selectedDiLoCoBase) return;
+    const servers = dilocoServersQ.data;
+    if (!servers) return; // still loading; don't clobber
+    if (!servers.some((s) => s.base_url === selectedDiLoCoBase)) {
+      setDilocoPersistError(
+        `Previously-selected DiLoCo server ${selectedDiLoCoBase} is no longer ` +
+          `in the server list. Re-pick below or DiLoCo will be off for this submit.`,
+      );
+      setSelectedDiLoCoBase("");
+    }
+  }, [dilocoServersQ.data, selectedDiLoCoBase]);
+  // Clear the persistence warning once the operator makes a fresh
+  // selection — they've acknowledged it by acting.
+  useEffect(() => {
+    if (selectedDiLoCoBase) setDilocoPersistError(null);
+  }, [selectedDiLoCoBase]);
+  // /info for the selected server — used to seed sensible defaults
+  // (sync_every from dylu_base_sync_every, dylu requirement, etc.)
+  // and to flag obvious mismatches. Disabled when no server picked.
+  const dilocoInfoQ = useQuery({
+    queryKey: ["diloco", "info", selectedDiLoCoBase],
+    queryFn: () => api.diLoCoServerInfo(selectedDiLoCoBase),
+    enabled: !!selectedDiLoCoBase,
+    staleTime: 60_000,
+  });
+  // The launch topology is the server's declared backend, not an operator
+  // choice: a "collective" server runs one torchrun job of N replicas, while
+  // http/shared_memory servers use the worker pool. Derived from /info so the
+  // submit path and UI stay consistent with what the worker will actually
+  // launch (and validate). False until /info resolves (and for older servers
+  // that don't advertise a backend) — the safe worker-pool default.
+  const diCollective =
+    dilocoInfoQ.data?.expected_client_settings?.backend === "collective";
+  // A collective group's world size IS the server's declared num_workers, so
+  // seed the replica count (= nproc / GPU reservation) from it once /info
+  // resolves. Keyed on the declared count so switching servers re-seeds; the
+  // operator can still override in the input below.
+  useEffect(() => {
+    const declared = dilocoInfoQ.data?.num_workers;
+    if (diCollective && declared && declared >= 2) {
+      setDiReplicate(declared);
+    }
+  }, [diCollective, dilocoInfoQ.data?.num_workers]);
+  // Under DiLoCo the worker no longer takes a model path: it fetches the
+  // model definition (config + custom code + tokenizer) from the server's
+  // /model_def endpoint, builds the model empty on meta, and pulls weights
+  // via the parameter sync (issue #53). So there is nothing to seed into
+  // --model-id-or-path here — the field is ignored on DiLoCo submissions
+  // (its help text says so) and the server-side fingerprint check stays as
+  // defense-in-depth. sync_every / dylu / bf16_comm / num_fragments are
+  // server-authoritative too; the picker shows the server's values
+  // read-only rather than seeding the form.
 
   // Dataset-source selector — state + queries + seeding live in the
   // shared hook. ``null`` = local (in-process loader). The hook waits
@@ -109,7 +340,12 @@ export function SubmitModal({ project, config, onClose, onSubmitted }: Props) {
     initial: overridesQ.data?.dataset_source ?? null,
   });
 
-  const maxGpus = Math.max(1, gpusQ.data?.length ?? 1);
+  // No clamp to >=1: zero-GPU training dispatches go through (the
+  // scheduler routes them past the placement search, and
+  // launcher.build_command falls back from nproc_per_node='gpu' to 1
+  // when no GPU is reserved -- mirrors the train CLI behaviour).
+  // Useful for CPU debugging on hosts with no visible CUDA device.
+  const maxGpus = gpusQ.data?.length ?? 0;
   const idleGpuCount = useMemo(() => {
     if (!gpusQ.data) return null;
     // Mirror the scheduler's dispatch rule: a GPU is available iff it
@@ -145,14 +381,26 @@ export function SubmitModal({ project, config, onClose, onSubmitted }: Props) {
   useEffect(() => {
     if (gpusTouched) return;
     const cached = overridesQ.data?.requested_gpus;
-    if (typeof cached === "number" && cached >= 1) {
-      setRequestedGpus(Math.max(1, Math.min(maxGpus, cached)));
+    if (typeof cached === "number" && cached >= 0) {
+      setRequestedGpus(Math.max(0, Math.min(maxGpus, cached)));
       return;
     }
     if (fixedWorkerCount !== null) {
-      setRequestedGpus(Math.max(1, Math.min(maxGpus, fixedWorkerCount)));
+      setRequestedGpus(Math.max(0, Math.min(maxGpus, fixedWorkerCount)));
     }
   }, [fixedWorkerCount, gpusTouched, maxGpus, overridesQ.data?.requested_gpus]);
+
+  // Clamp requestedGpus into [0, maxGpus] whenever the GPU list
+  // resolves. Independent of the seed-from-cache logic above so it
+  // also catches the "no cached override, no fixed worker count,
+  // initial useState(1) on a 0-GPU host" case -- without this the
+  // form ships requested_gpus=1 to the scheduler on hosts that have
+  // no GPU at all. Idempotent w.r.t. the seed effect; ordering
+  // between the two doesn't matter.
+  useEffect(() => {
+    if (gpusQ.data === undefined) return;
+    setRequestedGpus((cur) => Math.max(0, Math.min(maxGpus, cur)));
+  }, [gpusQ.data, maxGpus]);
 
   // Seed form values from cache once both schema and overrides have loaded.
   // Only seed entries whose dest exists in the current schema; silently
@@ -238,11 +486,20 @@ export function SubmitModal({ project, config, onClose, onSubmitted }: Props) {
     return onlyId !== membersQ.data?.self_node_id;
   }, [clusterActive, mnState.selected, membersQ.data?.self_node_id]);
 
+  // Batch enqueue: spawn one job per request, sequentially (deterministic
+  // ordering; each queue_id is minted server-side). Handles the common case
+  // of a single request too, so the single-node path always routes here.
   const enqueue = useMutation({
-    mutationFn: api.enqueue,
-    onSuccess: (item) => {
+    mutationFn: async (reqs: EnqueueRequest[]) => {
+      const items = [];
+      for (const req of reqs) {
+        items.push(await api.enqueue(req));
+      }
+      return items;
+    },
+    onSuccess: (items) => {
       qc.invalidateQueries({ queryKey: ["queue"] });
-      onSubmitted?.(item.queue_id);
+      if (items[0]) onSubmitted?.(items[0].queue_id);
       onClose();
     },
   });
@@ -313,7 +570,8 @@ export function SubmitModal({ project, config, onClose, onSubmitted }: Props) {
       setValues({});
       setPriority(0);
       setGpusTouched(false);
-      setRequestedGpus(fixedWorkerCount !== null ? Math.max(1, Math.min(maxGpus, fixedWorkerCount)) : 1);
+      setRequestedGpus(fixedWorkerCount !== null ? Math.max(0, Math.min(maxGpus, fixedWorkerCount)) : 1);
+      setNprocOverride("");
       // Also reset cluster panel state — "Reset to defaults" now
       // means "drop everything we cached for this config", including
       // the multi-node selection. Re-seeded by the seeding effect on
@@ -403,6 +661,21 @@ export function SubmitModal({ project, config, onClose, onSubmitted }: Props) {
         allow_version_mismatch: mnState.allowMismatch,
         dataset_source: datasetSource,
       };
+      // DiLoCo composition: if the picker selected a server, fold the
+      // composition block into the submit so every per-rank job joins
+      // one DiLoCo worker group. The master resolves the base
+      // worker_id (auto-mints when blank) and the bearer token.
+      if (selectedDiLoCoBase) {
+        const trimmedBase = composeWorkerIdBase.trim();
+        const hb = diHeartbeat.trim();
+        const hbNum = hb === "" ? null : Number(hb);
+        req.diloco = {
+          server_addr: selectedDiLoCoBase,
+          worker_id: trimmedBase || null,
+          heartbeat_interval:
+            hbNum !== null && Number.isFinite(hbNum) ? hbNum : null,
+        };
+      }
       submitCluster.mutate(req);
       return;
     }
@@ -420,14 +693,73 @@ export function SubmitModal({ project, config, onClose, onSubmitted }: Props) {
         gpus = localNproc;
       }
     }
-    enqueue.mutate({
-      project_dir: project.project_dir,
-      config: config.name,
-      dynamic_args: dyn,
-      requested_gpus: gpus,
-      priority,
-      dataset_source: datasetSource,
-    });
+    const trimmedNproc = nprocOverride.trim();
+
+    // Collective topology: ONE torchrun job of N replicas (not the N-job worker
+    // pool). nproc + requested_gpus = the replica count; ``diloco_replicate``
+    // marks the job collective, and the scheduler validates the param server
+    // actually declares 'collective' before deriving DILOCO_REPLICATE. Mirrors
+    // the CLI's `forgather submit --diloco-replicate N`.
+    if (diCollective && selectedDiLoCoBase) {
+      const diloco = buildDiLoCoPayload({
+        base: selectedDiLoCoBase,
+        heartbeatInterval: diHeartbeat,
+        workerId: "",
+        replicate: diReplicate,
+      });
+      const req: EnqueueRequest = {
+        project_dir: project.project_dir,
+        config: config.name,
+        dynamic_args: dyn,
+        requested_gpus: diReplicate,
+        priority,
+        dataset_source: datasetSource,
+        job_params: { nproc: String(diReplicate), ...(diloco ? { diloco } : {}) },
+      };
+      enqueue.mutate([req]);
+      return;
+    }
+
+    // DiLoCo batch: one job per pool member (enabled stopped + new). With
+    // no pool members (or no DiLoCo server) we spawn a single auto-named
+    // job — the pre-pool behavior.
+    const groupWorkerIds: Array<string | null> =
+      selectedDiLoCoBase && poolWorkerIds.length > 0 ? poolWorkerIds : [null];
+    // The sync backend is NOT chosen here (issue #154): workers submit
+    // backend-agnostic, and the scheduler queries the param server's /info just
+    // before torchrun. For a shared_memory server it derives the per-host region
+    // dir + group size from the server's worker count — so there's no
+    // submit-time group id to mint.
+    // Build one enqueue request for a given worker_id (null == let the
+    // scheduler auto-assign, i.e. fall back to the queue_id).
+    const buildRequest = (workerId: string | null): EnqueueRequest => {
+      const job_params: Record<string, unknown> = {};
+      if (trimmedNproc) job_params.nproc = trimmedNproc;
+      // DiLoCo opt-in: hand the chosen server + dependent settings to
+      // the scheduler, which translates them into DILOCO_* env vars on
+      // the spawned process. Only attached when the operator actually
+      // picked a server in the radio group ("" = None).
+      const diloco = buildDiLoCoPayload({
+        base: selectedDiLoCoBase,
+        heartbeatInterval: diHeartbeat,
+        workerId: workerId ?? "",
+      });
+      if (diloco) job_params.diloco = diloco;
+      return {
+        project_dir: project.project_dir,
+        config: config.name,
+        dynamic_args: dyn,
+        requested_gpus: gpus,
+        priority,
+        dataset_source: datasetSource,
+        ...(Object.keys(job_params).length > 0 ? { job_params } : {}),
+      };
+    };
+
+    const reqs: EnqueueRequest[] = groupWorkerIds.map((wid) =>
+      buildRequest(wid),
+    );
+    enqueue.mutate(reqs);
   };
 
   return (
@@ -474,24 +806,46 @@ export function SubmitModal({ project, config, onClose, onSubmitted }: Props) {
                   GPUs
                   <input
                     type="number"
-                    min={1}
+                    min={0}
                     max={maxGpus}
                     value={requestedGpus}
                     onChange={(e) => {
                       setGpusTouched(true);
-                      setRequestedGpus(
-                        Math.max(
-                          1,
-                          Math.min(maxGpus, Number(e.target.value) || 1),
-                        ),
-                      );
+                      const raw = Number(e.target.value);
+                      const n = Number.isFinite(raw) ? raw : 0;
+                      setRequestedGpus(Math.max(0, Math.min(maxGpus, n)));
                     }}
                   />
                   {idleGpuCount !== null && (
                     <span className="muted">
                       ({idleGpuCount} idle of {maxGpus})
+                      {maxGpus === 0 && " — CPU only"}
                     </span>
                   )}
+                  {requestedGpus === 0 && maxGpus > 0 && (
+                    <span className="muted">
+                      0 = run on CPU (nproc_per_node='gpu' falls back to 1)
+                    </span>
+                  )}
+                </label>
+                <label>
+                  nproc
+                  <input
+                    type="text"
+                    value={nprocOverride}
+                    onChange={(e) => setNprocOverride(e.target.value)}
+                    placeholder={formatNproc(nproc)}
+                    style={{ width: "6em" }}
+                    title={
+                      "Override torchrun's --nproc-per-node for this " +
+                      "submit. Blank = use the config's nproc_per_node " +
+                      "(shown as placeholder). Accepts an integer or " +
+                      "torchrun's 'gpu' / 'cpu' / 'auto' sentinels. " +
+                      "Useful for CPU debugging when the config declares " +
+                      "'gpu' but you want, e.g., 4 worker processes."
+                    }
+                  />
+                  <span className="muted">override</span>
                 </label>
               </div>
 
@@ -565,7 +919,7 @@ export function SubmitModal({ project, config, onClose, onSubmitted }: Props) {
             // sections are open, the CSS clamps each to half the
             // available body height and the inner table scrolls
             // independently.
-            <details className="submit-section" open>
+            <details className="submit-section">
               <summary>
                 <h4 className="dyn-heading">
                   Multi-node{" "}
@@ -586,7 +940,38 @@ export function SubmitModal({ project, config, onClose, onSubmitted }: Props) {
             </details>
           )}
 
-          <details className="submit-section" open>
+          {/* Render the picker whenever the server list has resolved
+              (even if it's empty) so the persistence-warning banner
+              has somewhere to surface. Hiding the picker on an empty
+              list defeated the whole point of the warning. */}
+          {dilocoServersQ.data && (
+            <DiLoCoPicker
+              servers={dilocoServersQ.data}
+              selectedBase={selectedDiLoCoBase}
+              onSelectBase={setSelectedDiLoCoBase}
+              heartbeatInterval={diHeartbeat}
+              setHeartbeatInterval={setDiHeartbeat}
+              collective={diCollective}
+              replicate={diReplicate}
+              setReplicate={setDiReplicate}
+              resumableWorkers={resumableWorkers}
+              knownWorkersLoading={knownWorkersQ.isLoading}
+              disabledStopped={disabledStopped}
+              setDisabledStopped={setDisabledStopped}
+              newWorkers={newWorkers}
+              setNewWorkers={setNewWorkers}
+              poolWorkerIds={poolWorkerIds}
+              persistError={dilocoPersistError}
+              infoLoading={dilocoInfoQ.isLoading}
+              infoError={dilocoInfoQ.error}
+              info={dilocoInfoQ.data ?? null}
+              clusterFanout={useClusterFanout}
+              composeWorkerIdBase={composeWorkerIdBase}
+              setComposeWorkerIdBase={setComposeWorkerIdBase}
+            />
+          )}
+
+          <details className="submit-section">
             <summary>
               <h4 className="dyn-heading">
                 Dynamic arguments
@@ -655,7 +1040,15 @@ export function SubmitModal({ project, config, onClose, onSubmitted }: Props) {
                 ? "Submitting…"
                 : useClusterFanout
                   ? `Submit to ${mnState.selected.size} nodes`
-                  : "Submit"}
+                  : selectedDiLoCoBase && diCollective
+                    ? `Submit collective (${diReplicate} replica${
+                        diReplicate === 1 ? "" : "s"
+                      })`
+                    : selectedDiLoCoBase && poolWorkerIds.length > 0
+                      ? `Submit ${poolWorkerIds.length} worker${
+                          poolWorkerIds.length === 1 ? "" : "s"
+                        }`
+                      : "Submit"}
             </button>
           </div>
         </footer>
@@ -668,5 +1061,869 @@ function formatNproc(v: number | string | null): string {
   if (v === null) return "(unknown)";
   if (typeof v === "string") return `"${v}"`;
   return String(v);
+}
+
+// ---------------------------------------------------------------------------
+// DiLoCo
+// ---------------------------------------------------------------------------
+
+interface DiLoCoPersisted {
+  base: string;
+  heartbeatInterval: string;
+}
+
+const DEFAULT_DILOCO_PERSISTED: DiLoCoPersisted = {
+  base: "",
+  heartbeatInterval: "",
+};
+
+interface ResumableWorker {
+  name: string;
+  output_dir?: string | null;
+}
+
+interface DiLoCoPickerProps {
+  servers: DiLoCoServer[];
+  selectedBase: string;
+  onSelectBase: (base: string) => void;
+  heartbeatInterval: string;
+  setHeartbeatInterval: (v: string) => void;
+  // Launch topology (non-cluster only; single-host). Derived from the server's
+  // declared backend (collective vs http/shared_memory), not an operator
+  // choice — shown read-only so the operator can see what will launch.
+  collective: boolean;
+  replicate: number;
+  setReplicate: (v: number) => void;
+  // Worker pool (batch submit; non-cluster only).
+  resumableWorkers: ResumableWorker[];
+  knownWorkersLoading: boolean;
+  disabledStopped: Set<string>;
+  setDisabledStopped: Dispatch<SetStateAction<Set<string>>>;
+  newWorkers: string[];
+  setNewWorkers: Dispatch<SetStateAction<string[]>>;
+  poolWorkerIds: string[];
+  persistError: string | null;
+  infoLoading: boolean;
+  infoError: unknown;
+  info: DiLoCoInfo | null;
+  clusterFanout: boolean;
+  // Multi-node DiLoCo composition: when ``clusterFanout`` is true and
+  // a server is selected, the bundle becomes one DiLoCo group. The
+  // operator can pin a base worker_id here or leave it blank to let
+  // the master auto-mint one.
+  composeWorkerIdBase: string;
+  setComposeWorkerIdBase: (v: string) => void;
+}
+
+/** Radio picker over the unified DiLoCo server list, with the
+ *  dependent worker settings revealed only when a server is selected.
+ *  "None" is always present and is the default — operators who don't
+ *  want DiLoCo never see clutter beyond a single extra row. */
+function DiLoCoPicker(props: DiLoCoPickerProps) {
+  const {
+    servers,
+    selectedBase,
+    onSelectBase,
+    heartbeatInterval,
+    setHeartbeatInterval,
+    collective,
+    replicate,
+    setReplicate,
+    resumableWorkers,
+    knownWorkersLoading,
+    disabledStopped,
+    setDisabledStopped,
+    newWorkers,
+    setNewWorkers,
+    poolWorkerIds,
+    persistError,
+    infoLoading,
+    infoError,
+    info,
+    clusterFanout,
+    composeWorkerIdBase,
+    setComposeWorkerIdBase,
+  } = props;
+
+  // Local UI state for the pool's add/generate controls. Hooks must run
+  // unconditionally, so they precede the cluster-fanout early return.
+  const [addName, setAddName] = useState<string>("");
+  // Default 1: for the common small-worker-count case it's quicker to leave it
+  // at 1 and click Generate N times than to edit the number first (which is
+  // usually not the value you want anyway).
+  const [genCount, setGenCount] = useState<string>("1");
+  const [generating, setGenerating] = useState<boolean>(false);
+  const [poolError, setPoolError] = useState<string | null>(null);
+
+  // Every name already claimed in the pool — stopped roster ids + added new
+  // ones. Used to reject duplicate adds and to keep generated batches disjoint.
+  const claimedNames = useMemo(() => {
+    const s = new Set<string>();
+    for (const w of resumableWorkers) s.add(w.name);
+    for (const n of newWorkers) s.add(n);
+    return s;
+  }, [resumableWorkers, newWorkers]);
+
+  // Toggling tracks the disabled exceptions: a name in the set is OFF.
+  const toggleStopped = (name: string) => {
+    setPoolError(null);
+    setDisabledStopped((prev) => {
+      const next = new Set(prev);
+      if (next.has(name)) next.delete(name);
+      else next.add(name);
+      return next;
+    });
+  };
+
+  const addWorker = (raw: string) => {
+    const name = raw.trim();
+    if (!name) return;
+    if (resumableWorkers.some((w) => w.name === name)) {
+      setPoolError(
+        `"${name}" is a stopped worker — toggle its chip above to resume it.`,
+      );
+      return;
+    }
+    if (newWorkers.includes(name)) {
+      setPoolError(`"${name}" is already in the pool.`);
+      return;
+    }
+    setNewWorkers((prev) => [...prev, name]);
+    setAddName("");
+    setPoolError(null);
+  };
+
+  const removeNewWorker = (name: string) => {
+    setNewWorkers((prev) => prev.filter((n) => n !== name));
+    setPoolError(null);
+  };
+
+  const generateBatch = async () => {
+    const count = parseInt(genCount, 10);
+    if (!Number.isFinite(count) || count < 1) {
+      setPoolError("Enter a worker count of 1 or more.");
+      return;
+    }
+    setGenerating(true);
+    setPoolError(null);
+    try {
+      const names = await api.generateDiLoCoWorkerNames(count, [
+        ...claimedNames,
+      ]);
+      setNewWorkers((prev) => [...prev, ...names]);
+    } catch (e) {
+      setPoolError((e as Error).message);
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  // Multi-node composition: the bundle joins the chosen server as ONE
+  // logical DiLoCo worker group, all ranks sharing one base worker_id
+  // (the PP callback appends ``_pp<rank>``). The worker pool doesn't
+  // apply here — composition is one-bundle-one-group; K independent
+  // groups is a follow-up (CLI ``--diloco-worker-count`` + non-overlap
+  // member partitioning). Show the radio + heartbeat + optional base
+  // worker_id, hide the pool.
+  if (clusterFanout) {
+    return (
+      <details className="submit-section">
+        <summary>
+          <h4 className="dyn-heading">
+            DiLoCo{" "}
+            {!selectedBase && (
+              <span className="muted">— none (vanilla PP submit)</span>
+            )}
+            {selectedBase && (
+              <span className="muted">— compose with {selectedBase}</span>
+            )}
+          </h4>
+        </summary>
+
+        <div style={{ padding: "4px 8px 8px 8px" }}>
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 4,
+              marginBottom: 8,
+            }}
+          >
+            <label>
+              <input
+                type="radio"
+                name="diloco-server"
+                checked={selectedBase === ""}
+                onChange={() => onSelectBase("")}
+              />{" "}
+              <strong>None</strong>{" "}
+              <span className="muted">
+                — submit as a plain multi-node training bundle
+              </span>
+            </label>
+            {servers.map((s) => (
+              <label key={s.id}>
+                <input
+                  type="radio"
+                  name="diloco-server"
+                  checked={selectedBase === s.base_url}
+                  onChange={() => onSelectBase(s.base_url)}
+                />{" "}
+                <strong>{s.label}</strong>{" "}
+                <span className="muted">
+                  — {s.base_url}
+                  {s.source === "registered" && " (external)"}
+                  {s.source === "local" && !s.alive && " (not running)"}
+                </span>
+              </label>
+            ))}
+          </div>
+          {selectedBase && (
+            <>
+              <div
+                className="muted"
+                style={{ fontSize: "smaller", marginBottom: 8 }}
+              >
+                The bundle becomes <strong>one DiLoCo worker group</strong>:
+                every per-rank training job shares the base worker id and
+                the PP callback appends <code>_pp&lt;rank&gt;</code>. The
+                master forwards the server bearer to every peer.
+              </div>
+              <label style={{ display: "block", maxWidth: "20em" }}>
+                base worker_id{" "}
+                <span className="muted">(blank = auto-mint)</span>
+                <input
+                  type="text"
+                  value={composeWorkerIdBase}
+                  onChange={(e) => setComposeWorkerIdBase(e.target.value)}
+                  placeholder="leave blank for memorable default"
+                  style={{ width: "100%" }}
+                />
+              </label>
+              <label
+                style={{
+                  display: "block",
+                  maxWidth: "12em",
+                  marginTop: 8,
+                }}
+              >
+                heartbeat_interval (s)
+                <input
+                  type="number"
+                  min={0}
+                  step={1}
+                  value={heartbeatInterval}
+                  onChange={(e) => setHeartbeatInterval(e.target.value)}
+                  placeholder="30"
+                  style={{ width: "100%" }}
+                />
+              </label>
+            </>
+          )}
+        </div>
+      </details>
+    );
+  }
+
+  return (
+    // Expanded by default (like the model/dataset sections) so the
+    // current DiLoCo state — including a reset-to-None when a prior
+    // selection couldn't be restored — is always visible at a glance.
+    // Collapsing it on "None" previously hid the reset (issue #95).
+    // Still user-collapsible: this only sets the initial open state.
+    <details className="submit-section">
+      <summary>
+        <h4 className="dyn-heading">
+          DiLoCo{" "}
+          {!selectedBase && !persistError && (
+            <span className="muted">— none (vanilla training)</span>
+          )}
+          {selectedBase && (
+            <span className="muted">— join {selectedBase}</span>
+          )}
+          {!selectedBase && persistError && (
+            <span style={{ color: "tomato" }}>
+              ⚠ previous selection couldn't be restored — re-pick below
+            </span>
+          )}
+        </h4>
+      </summary>
+
+      <div style={{ padding: "4px 8px 8px 8px" }}>
+        {persistError && (
+          <div
+            role="alert"
+            style={{
+              padding: "6px 8px",
+              marginBottom: 8,
+              border: "1px solid tomato",
+              borderRadius: 4,
+              color: "tomato",
+              fontSize: "smaller",
+            }}
+          >
+            {persistError}
+          </div>
+        )}
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: 4,
+            marginBottom: 8,
+          }}
+        >
+          <label>
+            <input
+              type="radio"
+              name="diloco-server"
+              checked={selectedBase === ""}
+              onChange={() => onSelectBase("")}
+            />{" "}
+            <strong>None</strong>{" "}
+            <span className="muted">— run as a regular training job</span>
+          </label>
+          {servers.map((s) => (
+            <label key={s.id}>
+              <input
+                type="radio"
+                name="diloco-server"
+                checked={selectedBase === s.base_url}
+                onChange={() => onSelectBase(s.base_url)}
+              />{" "}
+              <strong>{s.label}</strong>{" "}
+              <span className="muted">
+                — {s.base_url}
+                {s.source === "registered" && " (external)"}
+                {s.source === "local" && !s.alive && " (not running)"}
+              </span>
+            </label>
+          ))}
+        </div>
+
+        {selectedBase && (
+          <>
+            {infoLoading && (
+              <div className="muted">Loading server info…</div>
+            )}
+            {!!infoError && (
+              <div className="muted" style={{ color: "tomato" }}>
+                Could not fetch /info: {(infoError as Error).message}
+              </div>
+            )}
+            {info && (
+              <div className="muted" style={{ marginBottom: 6 }}>
+                Server mode: <strong>{info.mode ?? "—"}</strong>
+                {info.expected_client_settings?.backend && (
+                  <>
+                    {" "}
+                    · backend{" "}
+                    <strong>{info.expected_client_settings.backend}</strong>
+                  </>
+                )}
+                {info.num_workers !== undefined && (
+                  <> · {info.num_workers} workers</>
+                )}
+                {info.num_parameters !== undefined && (
+                  <> · {info.num_parameters.toLocaleString()} params</>
+                )}
+              </div>
+            )}
+
+            {/* Server-authoritative settings (issue #95 follow-up). These
+                must match across the group, so the server owns them and
+                the worker reads them from /info — there is no operator
+                knob. Shown read-only so the operator can see what the
+                worker will use. */}
+            {info && (
+              <fieldset
+                disabled
+                style={{
+                  border: "1px solid var(--border, #444)",
+                  borderRadius: 4,
+                  padding: "6px 8px",
+                  marginBottom: 8,
+                }}
+              >
+                <legend className="muted" style={{ fontSize: "smaller" }}>
+                  Managed by server (read-only)
+                </legend>
+                <div
+                  className="muted"
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "1fr 1fr",
+                    gap: 4,
+                    fontSize: "smaller",
+                  }}
+                >
+                  <span>
+                    sync_every:{" "}
+                    <strong>
+                      {info.expected_client_settings?.sync_every ?? "—"}
+                    </strong>
+                  </span>
+                  <span>
+                    num_fragments:{" "}
+                    <strong>
+                      {info.expected_client_settings?.num_fragments_default ??
+                        1}
+                    </strong>
+                  </span>
+                  <span>
+                    dylu:{" "}
+                    <strong>
+                      {info.expected_client_settings?.dylu ? "on" : "off"}
+                    </strong>
+                  </span>
+                  <span>
+                    {/* Upload leg (worker → server pseudo-grads). Prefer
+                        the four-knob format when the server advertises
+                        it; fall back to the legacy ``bf16_comm`` so old
+                        servers still render. */}
+                    upload:{" "}
+                    <strong>
+                      {(() => {
+                        const ecs = info.expected_client_settings;
+                        const dt =
+                          ecs?.upload_dtype ??
+                          (ecs?.bf16_comm === false ? "fp32" : "bf16");
+                        const sr = ecs?.upload_sr ? " + SR" : "";
+                        return `${dt}${sr}`;
+                      })()}
+                    </strong>
+                  </span>
+                  <span>
+                    download:{" "}
+                    <strong>
+                      {(() => {
+                        const ecs = info.expected_client_settings;
+                        const dt = ecs?.download_dtype ?? "fp32";
+                        const sr = ecs?.download_sr ? " + SR" : "";
+                        return `${dt}${sr}`;
+                      })()}
+                    </strong>
+                  </span>
+                  {/* transport (grpc/http) and wire_format describe the
+                      over-the-wire bulk tensor legs, which only the http
+                      backend uses — for shared_memory / collective they're
+                      inert and showing them (always "http"/"pickle") just
+                      misleads. The backend itself is on the mode line above. */}
+                  {(info.expected_client_settings?.backend ?? "http") ===
+                    "http" && (
+                    <>
+                      <span>
+                        transport:{" "}
+                        <strong>{info.transport ?? "http"}</strong>
+                      </span>
+                      <span>
+                        wire_format:{" "}
+                        <strong>
+                          {info.expected_client_settings?.wire_format ??
+                            "pickle"}
+                        </strong>
+                      </span>
+                    </>
+                  )}
+                  <span>
+                    heartbeat_timeout:{" "}
+                    <strong>
+                      {info.expected_client_settings?.heartbeat_timeout !==
+                      undefined
+                        ? `${info.expected_client_settings.heartbeat_timeout}s`
+                        : "—"}
+                    </strong>
+                  </span>
+                </div>
+              </fieldset>
+            )}
+
+            <label style={{ display: "block", maxWidth: "12em" }}>
+              heartbeat_interval (s)
+              <input
+                type="number"
+                min={0}
+                step={1}
+                value={heartbeatInterval}
+                onChange={(e) => setHeartbeatInterval(e.target.value)}
+                placeholder="30"
+                style={{ width: "100%" }}
+              />
+            </label>
+
+            {/* Launch topology is the server's declared backend (shown in the
+                summary above), not an operator choice: a collective server
+                runs one torchrun job of N replicas; http/shared_memory servers
+                use the worker pool. The worker validates its launched backend
+                against the server and fails loud on disagreement, so there's
+                nothing safe to pick here — we just reflect the derived mode. */}
+            <div className="muted" style={{ fontSize: 11, marginBottom: 6 }}>
+              {collective ? (
+                <>
+                  Launch topology: <strong>collective</strong> — N replicas run
+                  as one torchrun job that all-reduce pseudo-gradients
+                  (single-host). One job, sized below; the worker pool doesn't
+                  apply.
+                </>
+              ) : (
+                <>
+                  Launch topology: <strong>worker pool</strong> — the sync
+                  backend (http / shared_memory) is declared on the param server
+                  and applied at launch, so workers can't disagree.
+                </>
+              )}
+            </div>
+
+            {collective ? (
+              <label style={{ display: "block", maxWidth: "16em" }}>
+                replicate degree (replicas)
+                <input
+                  type="number"
+                  min={2}
+                  step={1}
+                  value={replicate}
+                  onChange={(e) =>
+                    setReplicate(Math.max(2, Number(e.target.value) || 2))
+                  }
+                  style={{ width: "100%" }}
+                />
+                <span className="muted" style={{ fontSize: 11 }}>
+                  = nproc_per_node and the GPU reservation for the one job.
+                  Seeded from the server's worker count; minimum 2 (a single
+                  replica has no peers to all-reduce).
+                </span>
+              </label>
+            ) : (
+              <WorkerPool
+                resumableWorkers={resumableWorkers}
+                knownWorkersLoading={knownWorkersLoading}
+                disabledStopped={disabledStopped}
+                newWorkers={newWorkers}
+                poolWorkerIds={poolWorkerIds}
+                addName={addName}
+                setAddName={setAddName}
+                genCount={genCount}
+                setGenCount={setGenCount}
+                generating={generating}
+                poolError={poolError}
+                onToggleStopped={toggleStopped}
+                onAddWorker={addWorker}
+                onRemoveNewWorker={removeNewWorker}
+                onGenerateBatch={generateBatch}
+              />
+            )}
+          </>
+        )}
+      </div>
+    </details>
+  );
+}
+
+interface WorkerPoolProps {
+  resumableWorkers: ResumableWorker[];
+  knownWorkersLoading: boolean;
+  disabledStopped: Set<string>;
+  newWorkers: string[];
+  poolWorkerIds: string[];
+  addName: string;
+  setAddName: (v: string) => void;
+  genCount: string;
+  setGenCount: (v: string) => void;
+  generating: boolean;
+  poolError: string | null;
+  onToggleStopped: (name: string) => void;
+  onAddWorker: (name: string) => void;
+  onRemoveNewWorker: (name: string) => void;
+  onGenerateBatch: () => void;
+}
+
+const CHIP_BASE: CSSProperties = {
+  display: "inline-flex",
+  alignItems: "center",
+  gap: 6,
+  fontSize: "smaller",
+  padding: "2px 8px",
+  borderRadius: 10,
+  background: "transparent",
+};
+
+/** The DiLoCo worker pool: a row of chips for stopped workers (toggle to
+ *  resume from checkpoint) and new workers (added manually or generated in
+ *  a batch; removable), plus the add/generate controls. On Submit one job is
+ *  spawned per enabled chip; an empty pool spawns a single auto-named worker. */
+function WorkerPool(props: WorkerPoolProps) {
+  const {
+    resumableWorkers,
+    knownWorkersLoading,
+    disabledStopped,
+    newWorkers,
+    poolWorkerIds,
+    addName,
+    setAddName,
+    genCount,
+    setGenCount,
+    generating,
+    poolError,
+    onToggleStopped,
+    onAddWorker,
+    onRemoveNewWorker,
+    onGenerateBatch,
+  } = props;
+
+  const count = poolWorkerIds.length;
+
+  return (
+    <div style={{ marginTop: 10 }}>
+      <div
+        style={{
+          display: "flex",
+          alignItems: "baseline",
+          justifyContent: "space-between",
+          gap: 8,
+        }}
+      >
+        <strong style={{ fontSize: "smaller" }}>Worker pool</strong>
+        <span className="muted" style={{ fontSize: "smaller" }}>
+          {count > 0
+            ? `${count} worker${count === 1 ? "" : "s"} will be spawned`
+            : "empty — one auto-named worker will be spawned"}
+        </span>
+      </div>
+
+      {/* Stopped workers — toggle on to relaunch under the old id and resume
+          from that worker's checkpoint. */}
+      <div style={{ marginTop: 6 }}>
+        <div className="muted" style={{ fontSize: "smaller" }}>
+          Stopped workers{" "}
+          <span style={{ opacity: 0.7 }}>
+            (resumed from checkpoint by default — toggle off to skip)
+          </span>
+        </div>
+        {knownWorkersLoading && (
+          <div className="muted" style={{ fontSize: "smaller", marginTop: 4 }}>
+            Loading roster…
+          </div>
+        )}
+        {!knownWorkersLoading && resumableWorkers.length === 0 && (
+          <div className="muted" style={{ fontSize: "smaller", marginTop: 4 }}>
+            None — the server has no stopped workers to resume.
+          </div>
+        )}
+        {resumableWorkers.length > 0 && (
+          <div
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              gap: 6,
+              marginTop: 4,
+            }}
+          >
+            {resumableWorkers.map((w) => {
+              const on = !disabledStopped.has(w.name);
+              const dir = (w.output_dir ?? "").replace(/\/+$/, "");
+              const leaf = dir.split("/").pop() || "";
+              return (
+                <button
+                  type="button"
+                  key={w.name}
+                  aria-pressed={on}
+                  onClick={() => onToggleStopped(w.name)}
+                  title={w.output_dir ?? undefined}
+                  style={{
+                    ...CHIP_BASE,
+                    cursor: "pointer",
+                    opacity: on ? 1 : 0.55,
+                    border: on
+                      ? "1px solid var(--accent, #7aa2f7)"
+                      : "1px dashed var(--border, #3b4261)",
+                  }}
+                >
+                  <span aria-hidden style={{ fontSize: "0.85em" }}>
+                    {on ? "☑" : "☐"}
+                  </span>
+                  {w.name}
+                  {leaf && leaf !== w.name && (
+                    <span className="muted"> · {leaf}</span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* New workers — added manually or generated; removable. */}
+      {newWorkers.length > 0 && (
+        <div style={{ marginTop: 8 }}>
+          <div className="muted" style={{ fontSize: "smaller" }}>
+            New workers
+          </div>
+          <div
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              gap: 6,
+              marginTop: 4,
+            }}
+          >
+            {newWorkers.map((name) => (
+              <span
+                key={name}
+                style={{
+                  ...CHIP_BASE,
+                  border: "1px solid var(--accent, #7aa2f7)",
+                }}
+              >
+                {name}
+                <button
+                  type="button"
+                  aria-label={`Remove ${name}`}
+                  title={`Remove ${name}`}
+                  onClick={() => onRemoveNewWorker(name)}
+                  style={{
+                    border: "none",
+                    background: "transparent",
+                    cursor: "pointer",
+                    padding: 0,
+                    lineHeight: 1,
+                    fontSize: "1.1em",
+                    color: "inherit",
+                  }}
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Add / generate controls. */}
+      <div
+        style={{
+          display: "flex",
+          flexWrap: "wrap",
+          alignItems: "flex-end",
+          gap: 8,
+          marginTop: 10,
+        }}
+      >
+        <label style={{ flex: "1 1 12em" }}>
+          <span className="muted" style={{ fontSize: "smaller" }}>
+            Add a worker
+          </span>
+          <div style={{ display: "flex", gap: 4, marginTop: 2 }}>
+            <input
+              type="text"
+              value={addName}
+              onChange={(e) => setAddName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  onAddWorker(addName);
+                }
+              }}
+              placeholder="worker name"
+              style={{ flex: 1, minWidth: 0 }}
+            />
+            <button
+              type="button"
+              className="secondary"
+              onClick={() => onAddWorker(addName)}
+              disabled={!addName.trim()}
+            >
+              Add
+            </button>
+          </div>
+        </label>
+
+        <label>
+          <span className="muted" style={{ fontSize: "smaller" }}>
+            Generate
+          </span>
+          <div style={{ display: "flex", gap: 4, marginTop: 2 }}>
+            <input
+              type="number"
+              min={1}
+              step={1}
+              value={genCount}
+              onChange={(e) => setGenCount(e.target.value)}
+              style={{ width: "4.5em" }}
+              title="How many random worker names to generate at once"
+            />
+            <button
+              type="button"
+              className="secondary"
+              onClick={onGenerateBatch}
+              disabled={generating}
+            >
+              {generating ? "Generating…" : "Generate"}
+            </button>
+          </div>
+        </label>
+      </div>
+
+      {poolError && (
+        <div
+          role="alert"
+          className="muted"
+          style={{ color: "tomato", fontSize: "smaller", marginTop: 6 }}
+        >
+          {poolError}
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface DiLoCoFormSnapshot {
+  base: string;
+  heartbeatInterval: string;
+  workerId: string;
+  // Launch topology (issue #154). ``replicate`` (> 1) marks a collective job:
+  // N replicas as one torchrun job that all-reduce. Absent → the normal worker
+  // pool. The sync backend itself is server-declared and never carried here.
+  replicate?: number;
+}
+
+
+/** Construct the ``job_params.diloco`` payload from the form snapshot.
+ *  Returns null when the operator picked "None" — callers should skip
+ *  ``job_params.diloco`` entirely in that case.
+ *
+ *  sync_every / num_fragments / dylu / bf16_comm are intentionally absent:
+ *  they are server-authoritative and the worker reads them from /info, so
+ *  the submission never carries them. */
+function buildDiLoCoPayload(
+  s: DiLoCoFormSnapshot,
+): Record<string, unknown> | null {
+  if (!s.base) return null;
+  // Pass the full URL with scheme through — the worker's
+  // DiLoCoClient routes ``http://`` cleartext and ``https://``
+  // through urllib_ssl_context, but cannot tell which the upstream
+  // wants from a bare ``host:port``. Stripping the scheme (as we
+  // did pre-#90) caused the worker to dial HTTP at a TLS-wrapped
+  // server, which slams the connection with RST. Only the trailing
+  // slash gets trimmed.
+  const serverAddr = s.base.replace(/\/$/, "");
+  const payload: Record<string, unknown> = {
+    server_addr: serverAddr,
+  };
+  const hb = s.heartbeatInterval.trim();
+  if (hb) {
+    const n = Number(hb);
+    if (Number.isFinite(n) && n >= 0) payload.heartbeat_interval = n;
+  }
+  const wid = s.workerId.trim();
+  if (wid) payload.worker_id = wid;
+  // Launch topology only. ``diloco_replicate`` marks a collective job; the
+  // scheduler validates the server declares 'collective' and derives
+  // DILOCO_REPLICATE (the torchrun world size rides job_params.nproc, set by the
+  // caller). The sync backend (http / shared_memory) is NOT carried — it's
+  // server-declared and derived at launch (issue #154).
+  if (s.replicate && s.replicate > 1) {
+    payload.diloco_replicate = s.replicate;
+  }
+  return payload;
 }
 

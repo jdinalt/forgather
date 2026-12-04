@@ -7,6 +7,10 @@
 #   ./build-webui.sh --install   # force `npm install` even if node_modules exists
 #   ./build-webui.sh --watch     # run `vite` dev server (live reload, no static dist)
 #
+# This builds ONLY the webui SPA. The API-docs cache (docs/.built/) is built
+# separately by `forgather docs build` (or ./build-docs.sh) — they are
+# independent steps so a webui rebuild never re-renders the docs.
+#
 # --clean is "clean only" so it's a one-shot reset (e.g. before
 # testing the Docker build's webui post-step from a known-empty
 # state). To clean and then rebuild, run --clean and then re-run the
@@ -79,7 +83,7 @@ for arg in "$@"; do
         --install) force_install=true ;;
         --watch|--dev) watch=true ;;
         -h|--help)
-            sed -n '2,11p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            sed -n '2,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -209,6 +213,10 @@ if $need_install; then
 else
     echo "[build-webui] node_modules up-to-date — skipping npm install (use --install to force)"
 fi
+
+# NOTE: the API-docs cache (docs/.built/) is intentionally NOT built here.
+# It is an independent artifact — render it with `forgather docs build` or
+# ./build-docs.sh. The Docs viewer falls back to raw markdown when it's absent.
 
 if $watch; then
     echo "[build-webui] starting Vite dev server (Ctrl+C to stop)"

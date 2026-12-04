@@ -6,8 +6,10 @@ import {
 } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, ControlAction, Job } from "../api";
+import { useDemoMode } from "../demoMode";
 import { persistGet, persistSet } from "../persist";
 import { ContextMenu } from "./ContextMenu";
+import { QueueSection } from "./QueueSection";
 import { TtyViewer } from "./TtyViewer";
 
 interface JobMenuTarget {
@@ -25,6 +27,7 @@ const JOB_TYPE_CHIPS: Record<Job["job_type"], { label: string; className: string
   eval: { label: "eval", className: "type-eval" },
   inference: { label: "serve", className: "type-inference" },
   dataset_server: { label: "dataset-srv", className: "type-inference" },
+  diloco_server: { label: "diloco-srv", className: "type-inference" },
   tensorboard: { label: "tb", className: "type-tensorboard" },
   mkdocs: { label: "docs", className: "type-mkdocs" },
   convert: { label: "convert", className: "type-convert" },
@@ -70,13 +73,29 @@ interface Props {
    *  fired so the trigger is one-shot. */
   autoWatchJobId?: string | null;
   onAutoWatchConsumed?: () => void;
+  /** Inference / dataset job cards surface "Open in …" buttons that
+   *  navigate to the matching operational panel with the row pre-
+   *  selected. Wired up through App.tsx, where the pending-pick state
+   *  lives. Inference takes ``(jobId, baseUrl)`` because cluster-mode
+   *  picker rows key on a base_url hash, not the job id; matching
+   *  by URL covers both modes. */
+  onOpenInferenceServer?: (jobId: string, baseUrl: string) => void;
+  onOpenDatasetServer?: (queueId: string) => void;
+  onOpenDiLoCoServer?: (queueId: string) => void;
 }
 
 /** Unified jobs view: JobRecords we launched + TrainerControlClient endpoints
  *  discovered elsewhere. Everything converges here once it's out of the
  *  queue (source="record" or "merged") or was started outside the server
  *  entirely (source="endpoint"). */
-export function JobsPanel({ autoWatchJobId, onAutoWatchConsumed }: Props = {}) {
+export function JobsPanel({
+  autoWatchJobId,
+  onAutoWatchConsumed,
+  onOpenInferenceServer,
+  onOpenDatasetServer,
+  onOpenDiLoCoServer,
+}: Props = {}) {
+  const demoMode = useDemoMode();
   const [includeDead, setIncludeDead] = useState(false);
   const [showTty, setShowTty] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -313,7 +332,9 @@ export function JobsPanel({ autoWatchJobId, onAutoWatchConsumed }: Props = {}) {
         <div className="jobs-header-controls">
           <button
             className="secondary"
-            disabled={completedOursCount === 0 || cleanup.isPending}
+            disabled={
+              demoMode || completedOursCount === 0 || cleanup.isPending
+            }
             onClick={() => {
               if (completedOursCount === 0) return;
               if (
@@ -327,7 +348,9 @@ export function JobsPanel({ autoWatchJobId, onAutoWatchConsumed }: Props = {}) {
               }
             }}
             title={
-              completedOursCount === 0
+              demoMode
+                ? "Read-only demo mode — cleanup is disabled"
+                : completedOursCount === 0
                 ? "No completed jobs to clean up"
                 : `Remove ${completedOursCount} completed job record(s)`
             }
@@ -357,6 +380,7 @@ export function JobsPanel({ autoWatchJobId, onAutoWatchConsumed }: Props = {}) {
         ref={listPaneRef}
         style={showTty ? { flex: `0 0 ${splitPct}%` } : undefined}
       >
+        <QueueSection />
         {jobs.length === 0 && (
           <div className="pane-state muted">
             No jobs yet. Submit one from a config's ▶ button or launch
@@ -381,6 +405,9 @@ export function JobsPanel({ autoWatchJobId, onAutoWatchConsumed }: Props = {}) {
               controlPending={
                 control.isPending && control.variables?.id === j.id
               }
+              onOpenInferenceServer={onOpenInferenceServer}
+              onOpenDatasetServer={onOpenDatasetServer}
+              onOpenDiLoCoServer={onOpenDiLoCoServer}
             />
           ))}
         </div>
@@ -524,6 +551,9 @@ function JobCard({
   onControl,
   onRemove,
   controlPending,
+  onOpenInferenceServer,
+  onOpenDatasetServer,
+  onOpenDiLoCoServer,
 }: {
   job: Job;
   status: Record<string, unknown> | null;
@@ -533,7 +563,11 @@ function JobCard({
   onControl: (action: ControlAction) => void;
   onRemove: () => void;
   controlPending: boolean;
+  onOpenInferenceServer?: (jobId: string, baseUrl: string) => void;
+  onOpenDatasetServer?: (queueId: string) => void;
+  onOpenDiLoCoServer?: (queueId: string) => void;
 }) {
+  const demoMode = useDemoMode();
   const startedSec = job.started_at ?? job.submitted_at ?? null;
   const started = startedSec ? new Date(startedSec * 1000).toLocaleString() : "—";
   const uptimeSec =
@@ -549,6 +583,7 @@ function JobCard({
   const isEval = job.job_type === "eval";
   const isInference = job.job_type === "inference";
   const isDatasetServer = job.job_type === "dataset_server";
+  const isDiLoCoServer = job.job_type === "diloco_server";
   const isTensorBoard = job.job_type === "tensorboard";
   const isMkDocs = job.job_type === "mkdocs";
   const isConvert = job.job_type === "convert";
@@ -623,6 +658,21 @@ function JobCard({
       : null;
   const dsUrl = dsPort
     ? `${jobScheme}://${urlHost(dsHost)}:${dsPort}`
+    : null;
+
+  // DiLoCo server: HTTP-only service. Same URL-rendering shape as
+  // dataset / inference — uses urlHost so a 0.0.0.0 bind resolves
+  // through routable_host instead of falling back to localhost.
+  const dilocoHost =
+    isDiLoCoServer && typeof job.job_params?.host === "string"
+      ? (job.job_params.host as string)
+      : null;
+  const dilocoPort =
+    isDiLoCoServer && typeof job.job_params?.port === "number"
+      ? (job.job_params.port as number)
+      : null;
+  const dilocoUrl = dilocoPort
+    ? `http://${urlHost(dilocoHost)}:${dilocoPort}`
     : null;
 
   // TensorBoard is the same idea: a local web server. ``bind_all`` →
@@ -726,6 +776,25 @@ function JobCard({
       {job.project_dir && isTraining && (
         <div className="queue-row-meta muted">{job.project_dir}</div>
       )}
+      {isTraining &&
+        typeof (job.job_params as { diloco?: { worker_id?: string } } | null)
+          ?.diloco?.worker_id === "string" && (
+          // Bridge: a DiLoCo training job is named ``q_<timestamp>_<hex>``
+          // here but registers with the DiLoCo server under the memorable
+          // ``worker_id`` the queue route stamped. Surface that name so
+          // the operator can correlate this row with the DiLoCo panel.
+          <div className="queue-dirs muted">
+            <div>
+              <span>worker:</span>{" "}
+              <code>
+                {String(
+                  (job.job_params as { diloco: { worker_id: string } })
+                    .diloco.worker_id,
+                )}
+              </code>
+            </div>
+          </div>
+        )}
       {isEval && job.job_params && (
         <div className="queue-dirs muted">
           <div>
@@ -750,21 +819,30 @@ function JobCard({
       )}
       {isInference && job.job_params && (
         <div className="queue-dirs muted">
+          {/* URL rendered as non-clickable code, matching the dataset
+              server card. The inference server speaks OpenAI-compatible
+              JSON on its root, not browser-friendly HTML — clicking it
+              just produced a "method not allowed" page and confused
+              operators. Copy-paste into a client (curl / SDK / the
+              Inference view) instead. */}
           <div>
             <span>url:</span>{" "}
-            {job.alive && inferenceUrl ? (
-              <a
-                href={inferenceUrl}
-                target="_blank"
-                rel="noreferrer"
-                onClick={(e) => e.stopPropagation()}
-              >
-                {inferenceUrl}
-              </a>
-            ) : (
-              <code>{inferenceUrl ?? "—"}</code>
-            )}
+            <code>{inferenceUrl ?? "—"}</code>
           </div>
+          {job.auth_token ? (
+            <div>
+              <span>token:</span>{" "}
+              <code>{job.auth_token}</code>
+            </div>
+          ) : demoMode ? (
+            <div>
+              <span>auth:</span> <em>hidden (demo mode)</em>
+            </div>
+          ) : (
+            <div>
+              <span>auth:</span> <em>--no-auth</em>
+            </div>
+          )}
           <div>
             <span>model:</span>{" "}
             <code>{String(job.job_params.model_path ?? "")}</code>
@@ -785,6 +863,40 @@ function JobCard({
           )}
         </div>
       )}
+      {isDiLoCoServer && job.job_params && (
+        <div className="queue-dirs muted">
+          <div>
+            <span>url:</span>{" "}
+            <code>{dilocoUrl ?? "—"}</code>
+          </div>
+          {job.auth_token ? (
+            <div>
+              <span>token:</span>{" "}
+              <code>{job.auth_token}</code>
+            </div>
+          ) : demoMode ? (
+            <div>
+              <span>auth:</span> <em>hidden (demo mode)</em>
+            </div>
+          ) : (
+            <div>
+              <span>auth:</span> <em>--no-auth</em>
+            </div>
+          )}
+          {job.job_params.bulk_cleartext === true && (
+            <div>
+              <span>bulk:</span>{" "}
+              <em>cleartext, no-auth (server-assigned ephemeral port)</em>
+            </div>
+          )}
+          {typeof job.job_params.num_workers === "number" && (
+            <div>
+              <span>workers:</span>{" "}
+              <code>{job.job_params.num_workers as number}</code>
+            </div>
+          )}
+        </div>
+      )}
       {isDatasetServer && job.job_params && (
         <div className="queue-dirs muted">
           <div>
@@ -795,6 +907,10 @@ function JobCard({
             <div>
               <span>token:</span>{" "}
               <code>{job.auth_token}</code>
+            </div>
+          ) : demoMode ? (
+            <div>
+              <span>auth:</span> <em>hidden (demo mode)</em>
             </div>
           ) : (
             <div>
@@ -897,6 +1013,49 @@ function JobCard({
         className="job-actions"
         onClick={(e) => e.stopPropagation()}
       >
+        {/* Jump to the matching operational panel with this row pre-
+            selected. Live-only — both panels' picker lists filter out
+            dead jobs, so the pre-select would be a no-op for a dead
+            record. Inspect dead records via the Jobs view itself. */}
+        {isInference && job.alive && onOpenInferenceServer && inferenceUrl && (
+          <button
+            className="secondary"
+            onClick={() =>
+              // /v1 suffix matches the picker-row URL shape used by
+              // both the local-job and cluster-server builders.
+              onOpenInferenceServer(job.id, inferenceUrl + "/v1")
+            }
+            title="Open the Inference view with this server selected"
+          >
+            Open in Inference
+          </button>
+        )}
+        {isDatasetServer && job.alive && onOpenDatasetServer && (
+          <button
+            className="secondary"
+            onClick={() =>
+              onOpenDatasetServer(job.queue_id ?? job.id)
+            }
+            title="Open the Datasets → Servers view with this server selected"
+          >
+            Open in Datasets
+          </button>
+        )}
+        {isDiLoCoServer &&
+          job.alive &&
+          onOpenDiLoCoServer &&
+          // DiLoCoPanel keys server selection on ``local:<queue_id>``
+          // — falling back to job.id would never resolve a match, so
+          // hide the button rather than dispatch a no-op pendingPick.
+          !!job.queue_id && (
+            <button
+              className="secondary"
+              onClick={() => onOpenDiLoCoServer(job.queue_id as string)}
+              title="Open the DiLoCo view with this server selected"
+            >
+              Open in DiLoCo
+            </button>
+          )}
         {canControl && (
           <>
             <button

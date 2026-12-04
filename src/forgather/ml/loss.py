@@ -430,9 +430,9 @@ class LinearCrossEntropyLoss:
                             "Installed cut-cross-entropy does not support "
                             "accum_e_fp32/accum_c_fp32 (needed for numerical stability "
                             "with %s weights). Training may exhibit lm_head spectral "
-                            "norm explosion. Install the latest version from source:\n"
+                            "norm explosion. Install from source:\n"
                             '  pip install "cut-cross-entropy @ '
-                            'git+https://github.com/apple/ml-cross-entropy.git"',
+                            'git+https://github.com/apple/ml-cross-entropy.git@b7a02791b234e187b524fb1dba6a812d521b203a"',
                             self.weight.dtype,
                         )
 
@@ -444,7 +444,7 @@ class LinearCrossEntropyLoss:
             except ImportError as e:
                 raise ImportError(
                     "cut-cross-entropy not installed. Install with:\n"
-                    '  pip install "cut-cross-entropy @ git+https://github.com/apple/ml-cross-entropy.git"'
+                    '  pip install "cut-cross-entropy @ git+https://github.com/apple/ml-cross-entropy.git@b7a02791b234e187b524fb1dba6a812d521b203a"'
                 ) from e
 
         elif impl == "liger":

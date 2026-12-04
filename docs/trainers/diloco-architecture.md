@@ -5,7 +5,9 @@ It is intended for developers who need to understand how the system works,
 troubleshoot issues, or implement new features.
 
 For user-facing documentation (CLI usage, quick start, API examples), see
-[diloco.md](diloco.md).
+[diloco.md](diloco.md). For a runnable, end-to-end CLI walkthrough, see the
+canonical example at
+[`examples/tiny_experiments/diloco/`](../../examples/tiny_experiments/diloco/README.md).
 
 ## Contents
 
@@ -17,14 +19,23 @@ For user-facing documentation (CLI usage, quick start, API examples), see
 - [Synchronization Modes](#synchronization-modes)
 - [Streaming DiLoCo (Fragments)](#streaming-diloco-fragments)
 - [Outer Optimizer Integration](#outer-optimizer-integration)
-- [Lifecycle and Data Flow](#lifecycle-and-data-flow)
-- [Fault Tolerance](#fault-tolerance)
-- [Server State Persistence](#server-state-persistence)
-- [CLI Layer](#cli-layer)
-- [Testing](#testing)
-- [Troubleshooting](#troubleshooting)
-- [Extension Points](#extension-points)
-- [Known Limitations](#known-limitations)
+- [Lifecycle and Data Flow](diloco-architecture-runtime.md#lifecycle-and-data-flow)
+- [Fault Tolerance](diloco-architecture-runtime.md#fault-tolerance)
+- [Server State Persistence](diloco-architecture-reference.md#server-state-persistence)
+- [CLI Layer](diloco-architecture-reference.md#cli-layer)
+- [Testing](diloco-architecture-reference.md#testing)
+- [Troubleshooting](diloco-architecture-reference.md#troubleshooting)
+- [Extension Points](diloco-architecture-reference.md#extension-points)
+- [Checkpoint state selection + empty-meta construction](diloco-architecture-reference.md#checkpoint-state-selection--empty-meta-construction)
+- [Known Limitations](diloco-architecture-reference.md#known-limitations)
+
+> This maintainer guide is split across three pages: this **design** page
+> (data structures, wire protocol, threading, sync modes, streaming, outer
+> optimizer), the [**runtime behavior**](diloco-architecture-runtime.md) page (lifecycle &
+> data flow, fault tolerance, statistics), and the
+> [**maintainer reference**](diloco-architecture-reference.md) page (state persistence, CLI,
+> testing, troubleshooting, extension points, checkpoint/meta-init,
+> known limitations).
 
 ---
 
@@ -73,12 +84,30 @@ The system has three operating dimensions that can be combined:
 
 ```
 src/forgather/ml/diloco/
-  __init__.py        Exports: DiLoCoServer, DiLoCoClient, DiLoCoWorker, FragmentManager, HealthMonitor
+  __init__.py        Exports: DiLoCoServer, DiLoCoClient, DiLoCoWorker, FragmentManager,
+                     HealthMonitor, OuterSyncBackend, HttpStarBackend, SyncResult,
+                     CoordinatorClient
   server.py          HTTP server, outer optimizer, sync barrier, fragment handling, fault tolerance
   client.py          HTTP client, tensor serialization, request construction, retry logic
+  sync_backend.py    OuterSyncBackend seam + HttpStarBackend (the bulk tensor-leg transport)
+  wire_cast.py       cast_for_upload: the HTTP backend's upload wire cast (fp32/bf16 + SR)
+  wire_serialize.py  Bulk payload codec: pickle | safetensors, the shared serialize seam
+  bulk_transport.py  BulkBytesTransport seam + HttpBytesTransport (the client's byte round-trip)
+  grpc_transport.py  GrpcBytesTransport: the client's gRPC bulk transport
+  grpc_bulk.py       Server gRPC servicer + listener + _CapturingHandler (reuses HTTP handlers)
+  proto/bulk.proto   gRPC bulk service; generated bulk_pb2*.py (proto/generate.sh)
+  shared_memory_region.py  ShmRegion: shared on-disk region mechanics (layout, flock, header, manifest)
+  shared_memory_aggregator.py  SharedMemoryAggregator: server-side region owner + outer step
+  shared_memory_backend.py  SharedMemoryBackend: worker-side follower (single-host shared-memory OuterSyncBackend)
+  collective_backend.py  CollectiveBackend: all-reduce + replicated outer optimizer
+  coordinator.py     CoordinatorClient (the coordination surface: heartbeat / info / model-def)
   worker.py          Optimizer hook, pseudo-gradient computation, streaming, reconnection
   fragments.py       FragmentManager: parameter splitting, scheduling
   health.py          HealthMonitor: background worker liveness detection
+  model_def.py       Model-definition bundle: include/exclude policy, deterministic
+                     tar packing, content hashing, traversal-safe extraction (issue #53)
+  model_stage.py     stage_model_def(): worker-side fetch+cache of the bundle into
+                     <output_dir>/diloco_model_def, with stamp reuse + file-lock
 
 src/forgather/cli/
   diloco.py          CLI command handlers (_server_cmd, _status_cmd, _worker_cmd)
@@ -86,6 +115,12 @@ src/forgather/cli/
 
 tests/unit/ml/diloco/
   test_server.py          Server: outer optimizer correctness, serialization
+  test_sync_backend.py    OuterSyncBackend delegation; worker backend-agnosticism
+  test_coordinator.py     CoordinatorClient delegation; worker coordinator wiring
+  test_shared_memory_aggregator.py  SharedMemoryAggregator: server-aggregates-followers, dynamic barrier, crash-reclaim
+  test_shared_memory_backend.py  SharedMemoryBackend follower: outer-step equivalence + fail-loud guards
+  test_shared_memory_resume.py  shared-memory checkpoint/resume coherence (#197/#198)
+  test_collective_backend.py  CollectiveBackend: multi-process all-reduce outer-step + cross-rank identity
   test_server_client.py   HTTP round-trip: register, submit, status
   test_worker.py          Worker: pseudo-gradients, optimizer hooks, full sync cycle
   test_async.py           Async mode, DN momentum, DyLU
@@ -125,7 +160,20 @@ _workers_lock: threading.Lock        # Protects _workers dict
 
 `WorkerInfo` is a dataclass with: `worker_id`, `hostname`, `registered_at`,
 `last_heartbeat`, `sync_round` (worker's count), `last_sync_server_round`
-(server round at last sync), `steps_per_second`, `extra`.
+(server round at last sync), `steps_per_second`, `output_dir`, `extra`, and
+`stats` (the worker's latest unified-stats snapshot — see
+[Unified statistics](diloco-architecture-runtime.md#unified-statistics)).
+
+`output_dir` is the worker's local output directory, reported at
+registration and surfaced per-worker in `/status`. It is used only by the
+webui to correlate a worker back to its forgather job: the primary key is
+`queue_id == worker_id`, but a run that reuses a stable custom worker-id
+(e.g. to resume from its own checkpoint) registers under an id that no
+longer equals the job's `queue_id`, so the panel falls back to matching the
+worker's `output_dir` against the job's resolved `output_dir`. The
+per-worker output-dir suffix and the registered worker-id share a single
+resolved source (the `--diloco-worker-id` Jinja arg, else `DILOCO_WORKER_ID`
+env), so the two stay in lockstep.
 
 **Synchronous state:**
 
@@ -139,9 +187,15 @@ _completed_rounds: Dict[int, Dict[str, Tensor]]       # round_number -> result (
 **Async state:**
 
 ```python
-_async_lock: threading.Lock                            # Serializes async submissions
+_async_lock: threading.RLock                           # Serializes async submissions (reentrant)
 _total_submissions: int                                # Total submissions received
-_dn_grad_buffer: List[Dict[str, Tensor]]               # Delayed Nesterov buffer
+_dn_delta: List[Tensor]                                # Delayed Nesterov running sum (per param)
+_dn_momentum: List[Tensor]                             # Delayed Nesterov momentum (per param)
+_dn_count: int                                         # Submissions since the last DN momentum step
+_grace_cond: threading.Condition                       # Grace window (bound to _async_lock)
+_grace_pending: Dict[str, Dict[str, Tensor]]           # Workers parked in the current window
+_grace_results: Dict[int, Dict[str, Tensor]]           # epoch -> post-flush params snapshot
+_grace_epoch: int                                      # Bumps once per flushed window
 ```
 
 **Fragment state (sync + async):**
@@ -160,7 +214,7 @@ _round_expected_workers: Optional[set]          # Worker IDs expected for curren
 _health_monitor: Optional[HealthMonitor]        # Background health checker (None if heartbeat_timeout=0)
 _total_worker_deaths: int                       # Cumulative dead worker count
 heartbeat_timeout: float                        # Seconds before a worker is considered dead (0 = disabled)
-min_workers: int                                # Floor for num_workers during death handling
+min_workers: int                                # Quorum: below it the run pauses (no outer step) until restored (see below)
 ```
 
 `_round_expected_workers` is the key data structure for fault-tolerant barriers.
@@ -194,17 +248,26 @@ _reconnections: int                   # Cumulative reconnection count
 fragments: List[List[str]]            # fragment_id -> list of param names
 param_to_fragment: Dict[str, int]     # param_name -> fragment_id
 num_fragments: int
+assignment: str                       # "strided" | "sequential"
+block_faithful: bool                  # split on block boundaries vs fallback
 ```
 
-Parameters are split into contiguous groups of roughly equal count (not equal
-tensor size). The first `total % N` fragments get one extra parameter.
+Following Streaming DiLoCo (arXiv:2501.18512), the model is split on
+**transformer-block boundaries** (discovered via `_no_split_modules`): each
+fragment is a set of whole blocks, assigned `strided` (block `i` -> fragment
+`i % N`, default) or `sequential` (contiguous runs), with embeddings attached to
+the first fragment and the final norm + LM head to the last. A model with no
+block plan falls back to a contiguous, roughly-equal-param-count split (the first
+`total % N` fragments get one extra param) with `block_faithful = False`.
 
 ---
 
 ## Wire Protocol
 
-All communication uses HTTP/1.1 over TCP. The server runs a
-`ThreadingHTTPServer` (one thread per request).
+The control plane uses HTTP/1.1 over TCP — the server runs a
+`ThreadingHTTPServer` (one thread per request). The bulk tensor legs use the same
+HTTP listener by default, or an optional streaming gRPC listener (`--grpc`); see
+[gRPC bulk transport](#grpc-bulk-transport-optional).
 
 ### Endpoints
 
@@ -214,9 +277,64 @@ All communication uses HTTP/1.1 over TCP. The server runs a
 | POST | `/submit_pseudograd` | Binary: header + tensors | Tensor: updated global params |
 | POST | `/submit_fragment_pseudograd` | Binary: header + tensors | Tensor: updated fragment params |
 | GET | `/global_params` | (none) | Tensor: global params |
-| POST | `/heartbeat` | JSON: `{worker_id, steps_per_second}` | JSON: `{status, sync_round, recommended_sync_every?}` |
+| POST | `/heartbeat` | JSON: `{worker_id, steps_per_second, stats?}` | JSON: `{status, sync_round, recommended_sync_every?, command?}` |
 | POST | `/deregister` | JSON: `{worker_id}` | JSON: `{status: "ok"}` |
 | GET | `/status` | (none) | JSON: server state |
+| GET | `/known_workers` | (none) | JSON: `{workers: [{worker_id, output_dir, last_registered, running}]}` |
+| GET | `/info` | (none) | JSON: negotiation facts + `model_hash` |
+| GET | `/model_def` | (none) | tar: model definition (config + code + tokenizer, no weights); `X-Forgather-Model-Hash` header |
+
+**Wire precision.** Four server-authoritative knobs — `upload_dtype`,
+`upload_sr`, `download_dtype`, `download_sr` — are advertised in `/info` and
+adopted by every worker. The **upload** cast happens worker-side in the sync
+backend (`HttpStarBackend`, via `wire_cast.cast_for_upload`) just before
+`/submit_pseudograd`; the **download** cast happens server-side via
+`_cast_for_download` on the params returned by `/register`,
+`/submit_pseudograd`, and `/submit_fragment_pseudograd`. Each cast optionally
+uses stochastic rounding (`fp32_to_bf16_stochastic_round`).
+The server's master parameters and outer-optimizer state always stay fp32;
+incoming tensors are accumulated in fp32 regardless of wire dtype. The legacy
+`bf16_comm` boolean is retained as a deprecated alias for `upload_dtype`.
+
+`/known_workers` returns every `worker_id` the server has ever seen — the
+roster `self._known_workers`, persisted with the server's checkpoints (see
+[Server state persistence](diloco-architecture-reference.md#server-state-persistence)).
+Each entry carries the worker's
+last-reported `output_dir`, its last registration time, and a `running`
+flag (true iff currently registered). The webui's submit modal surfaces the
+not-running entries as toggleable chips in its worker pool so an operator can
+relaunch a worker under its old id and thereby resume from that worker's own
+checkpoint — the checkpoint path is the worker-id-suffixed `output_dir`, so
+reusing the id is the only way to find it. Routed on the control port only and
+bearer-authenticated, like `/status`.
+
+`/model_def` is served from `self._model_def_dir`, resolved in `load_state`
+by `_resolve_model_def_dir`: the loaded checkpoint when it carries the
+definition (a self-contained `--from-checkpoint` model dir), else
+`output_dir` — the model's home. This fallback matters because a *rotated*
+server checkpoint (`checkpoints/checkpoint-N/`) holds only weights +
+`server_state.pt`; the definition (`config.json` + custom modeling/config
+`.py` + tokenizer) lives at the `output_dir` top level. Without the
+fallback, a server restarted off a rotated checkpoint would serve an empty
+bundle and every worker's config load would fail with "Unrecognized model"
+(issue #103). When neither dir carries a definition, `_model_def_dir` is
+`None` and `/model_def` returns 503 (loud failure, no empty bundle); the
+worker's `stage_model_def` independently refuses to stamp a bundle that has
+no `config.json`, so a definition-less fetch can never poison the staging
+cache. The folded `model_hash` is computed over `_model_def_dir`, so in the
+common case — the definition lives at `output_dir` — it is stable across a
+restart even though the loaded checkpoint dir changes. It shifts only if the
+server was first started from a *separate* self-contained `--from-checkpoint`
+dir that also carried the definition (first run resolves to that dir, a
+restart-from-rotated-checkpoint falls back to `output_dir`); the worst case
+there is a one-time bundle re-fetch by each worker, not an incorrect bundle.
+
+The include/exclude policy, deterministic packing, and traversal-safe
+extraction live in `forgather.ml.diloco.model_def`; the worker-side staging
+into `<output_dir>/diloco_model_def/` lives in
+`forgather.ml.diloco.model_stage`. Both `/info` and `/model_def` are
+control-plane endpoints (bearer-required, never served on the bulk
+listener).
 
 ### Binary tensor format (submit endpoints)
 
@@ -225,18 +343,64 @@ Pseudo-gradient submissions use a length-prefixed header format:
 ```
 [4 bytes: header length (big-endian uint32)]
 [header_length bytes: JSON header (UTF-8)]
-[remaining bytes: torch.save payload]
+[remaining bytes: serialized state-dict payload]
 ```
 
-The JSON header contains `worker_id` and optionally `fragment_id`. The tensor
-payload is a serialized `Dict[str, torch.Tensor]` produced by
-`torch.save(state_dict, BytesIO)`.
+The JSON header contains `worker_id`, optionally `fragment_id`, and `fmt` — the
+wire codec for this request's payload (see below). The payload is a serialized
+`Dict[str, torch.Tensor]`.
 
-### Tensor serialization
+### Tensor serialization (wire codec)
 
-Both client and server use `torch.save` / `torch.load` with `map_location="cpu"`
-and `weights_only=True`. This is the same format used by PyTorch checkpoints.
+The bulk payload codec is one of two, negotiated server-authoritatively via
+`/info` (`wire_format`, default `pickle`) and shared by both legs;
+`wire_serialize.py` is the single seam the client and server both delegate to:
+
+- **`pickle`** — `torch.save` / `torch.load` (`map_location="cpu"`,
+  `weights_only=True`). The historical format; dtypes ride implicitly inside the
+  pickle.
+- **`safetensors`** — `safetensors.torch.save` / `load`. No pickle (no
+  arbitrary-code deserialization), an explicit dtype/shape header on the wire,
+  zero-copy load, and the *same* format as on-disk checkpoints.
+
+The **upload** stamps its codec in the frame's `fmt` header so the server decodes
+each request regardless of its own setting; the **download** response carries no
+header, so the worker decodes it with the `wire_format` it adopted from `/info`.
+Absent `fmt` / `wire_format` ⇒ `pickle`, so an older peer stays interoperable.
 Response payloads use `Content-Type: application/octet-stream`.
+
+### gRPC bulk transport (optional)
+
+With `--grpc` the three bulk legs are served over a streaming gRPC (HTTP/2)
+listener instead of the HTTP control port, advertised via `/info`
+(`transport: "grpc"` + `grpc_endpoint`). The worker negotiates it
+(`GrpcBytesTransport`), falling back to HTTP when a server doesn't offer it; the
+control plane stays on HTTP. The same `[len][header][blob]` frame is chunked over
+the request/response streams (so the wire-codec negotiation is unchanged), and
+the server-side servicer reuses the **unmodified** HTTP submit/barrier handlers
+via an in-memory `_CapturingHandler` (`grpc_bulk.py`) — it reassembles the
+chunks, drives the handler, and captures the framed response + status, which it
+maps back to gRPC (200 → streamed bytes; 4xx/5xx → the corresponding gRPC
+status). The blocking barrier works unchanged in gRPC's thread pool. gRPC
+**supersedes** the cleartext bulk listener (one bulk fast-path).
+
+**Security (`_grpc_security`)** follows the control-plane TLS posture: a TLS
+server builds gRPC `ssl_server_credentials` from the *same* cert/key (plumbed to
+the server as file paths — gRPC needs PEM, not a Python `SSLContext`), so the
+bulk plane is encrypted and server-authenticated; a cleartext server runs gRPC
+cleartext (trusted-LAN). The worker authenticates by **bearer over the TLS
+channel** (`authenticate_grpc_context` checks the `authorization` metadata;
+`GrpcBytesTransport` sends it only over a secure channel). Unlike the HTTP control
+plane's mTLS-or-bearer (`ssl.CERT_OPTIONAL`), gRPC TLS has no `CERT_OPTIONAL`
+equivalent — a client cert is only verified/exposed under
+`require_client_auth=True`, which would reject every non-cert client at the
+handshake — so the worker-only bulk plane authenticates by bearer (the worker
+always holds the per-port token). The client mirrors the posture from the control
+scheme: an `https` control URL ⇒ a secure gRPC channel (CA bundle as the trust
+root); `http` ⇒ cleartext.
+
+The Python stubs (`proto/bulk_pb2*.py`) are generated from `proto/bulk.proto` and
+committed; regenerate with `proto/generate.sh`.
 
 ### Client retry behavior
 
@@ -249,6 +413,189 @@ Response payloads use `Content-Type: application/octet-stream`.
 - Default timeout: 600 seconds (sync submissions may block for a long time at
   the server barrier)
 
+### Sync backend seam
+
+The bulk tensor legs of a sync round — join (register + initial params),
+full-model and per-fragment pseudo-gradient submission, and leave (deregister) —
+are routed through an `OuterSyncBackend` (`sync_backend.py`) rather than called
+on the client directly. The seam also exposes a contribute-free
+`current_global_params` fetch for late-join/recovery. The worker owns everything
+local (pseudo-gradient computation via `ParamView`, applying the returned
+params, the DDP-rank broadcast, and scheduling); the backend owns *how* the
+worker reaches agreement on the next global params.
+
+`HttpStarBackend` is the reference implementation: a thin adapter over
+`DiLoCoClient` providing the HTTP central-parameter-server transport, held by the
+worker by default. Two non-HTTP siblings exist — `SharedMemoryBackend` (a CPU
+master region) and `CollectiveBackend` (an all-reduce + replicated outer
+optimizer), both detailed below. The seam lets the transport be any of these
+without changing the worker's `compute → synchronize → apply → broadcast` flow.
+
+The seam is the outer step, not a byte channel: `synchronize` takes a raw
+pseudo-gradient and returns a `SyncResult` carrying the agreed next global
+params (and the on-wire `sent_bytes` / `recv_bytes`), so a backend may run the
+outer optimizer centrally (HTTP), in a replicated copy per worker, or in place on
+a shared region — the worker is agnostic. Backends advertise capability flags
+(`runs_outer_optimizer`, `supports_async`, `fault_tolerant`) that callers honor
+rather than assume. Only the tensor legs are pluggable; the coordination plane is
+a separate surface (see *Coordinator surface* below).
+
+The backend also owns its **wire representation**: `ParamView` returns the raw
+pseudo-gradient (`snapshot - local`, in the live model dtype) and the upload cast
+to `upload_dtype` (with optional SR) is applied in `HttpStarBackend`, so a future
+backend can use a different representation (no cast for shared-memory, packed
+fp8/fp4 for a collective) without touching `ParamView`. The server-side download
+cast is unchanged.
+
+### Coordinator surface
+
+Coordination — everything that is not the bulk tensor exchange — is reached
+through a `CoordinatorClient` (`coordinator.py`), distinct from the sync backend.
+The worker holds both a `backend` (parameter authority / transport) and a
+`coordinator`, so a backend whose parameter authority is not the coordinator (a
+serverless collective, a shared-memory region) can coordinate over the HTTP
+server while exchanging params elsewhere.
+
+`CoordinatorClient` is a concrete thin facade over `DiLoCoClient` — coordination
+always speaks HTTP regardless of which backend moves the tensors, so it is not an
+ABC (unlike `OuterSyncBackend`). It covers the worker-process bring-up
+coordination: `heartbeat`, `get_info` (`/info` negotiation), and `fetch_model_def`
+(model staging). Two other coordination surfaces use their own `DiLoCoClient`
+instances and are outside this one: work-unit dispatch (`register_dataset` /
+`request_work` / `complete_work`), owned by the dataset layer, and control
+(`relay_command` / `save_state` / `shutdown` / `get_status`), owned by the CLI.
+
+### Shared-memory backend
+
+The single-host regime that positions DiLoCo as a DDP alternative. Co-located
+processes on one machine share a CPU master-weights region (a memory-mapped file
+under a per-group dir) instead of round-tripping the HTTP star. Because the region
+is single-host and the param server is co-located, the **server maps the same
+region and *is* the aggregator** — shared-memory is a transport swap of the HTTP
+star, not a second aggregation owner. Three pieces:
+
+- **`ShmRegion`** (`shared_memory_region.py`) — the on-disk mechanics shared by
+  both sides so they never disagree on the format: the byte layout, the
+  cross-process `flock` (`region.lock`), the int64 control header (magic,
+  generation, arrivals, group size, attach count), the manifest, and the fp32
+  master/accumulator views.
+- **`SharedMemoryAggregator`** (`shared_memory_aggregator.py`, server side) —
+  holds the region's ownership lease (an exclusive `flock` on `owner.lock` for the
+  server's lifetime), creates + seeds the region from the server's master, and
+  each round waits for the followers to contribute, hands the averaged
+  pseudo-gradient to the server's outer step (`step_fn`), and publishes the new
+  master. The server reuses its own master `ParameterList` + outer optimizer +
+  `save_state`/`load_state`, so the optimizer momentum is persisted and
+  `sync_round` advances — which is what makes a shared-memory run checkpoint and
+  resume coherently. The lease makes re-launch after a crash safe: a region
+  orphaned by a dead server has no live lease holder, so the next launch reclaims
+  and rebuilds it.
+- **`SharedMemoryBackend`** (`shared_memory_backend.py`, worker side) — a pure
+  follower built on `ShmRegion`. It never creates a region or self-elects; it
+  waits for the server's region, attaches, contributes its raw pseudo-gradient
+  (upcast to fp32) into the shared accumulator under the `flock`, and reads back
+  the master the server publishes. A worker omitting a name fails loud (the
+  average divides by the contributor count); `sent_bytes`/`recv_bytes` are 0.
+
+The barrier is **dynamic**, mirroring the HTTP path's `_round_expected_workers`:
+the server aggregates once arrivals reach the live-follower count (the region's
+attach count minus the server's own +1), but only *after* the full configured
+group has formed (a high-water mark), so a slow-to-arrive worker can't trigger a
+partial-group step and a follower that `leave()`s during the drain shrinks the
+expectation instead of deadlocking the rest. If the server's aggregation loop
+dies it clears the region magic so parked followers fail loud at once. The HTTP
+coordinator role (membership, `/info`, heartbeat, work-unit dispatch) is
+unchanged. The backend is selected by `DILOCO_BACKEND=shared_memory` (derived at
+launch by the scheduler from the server's `/info`); the region `group_dir` +
+`group_size` are advertised by the server in `/info` (`shm_group_dir` /
+`shm_group_size`, the server's stable configured worker count) and read by the
+follower — not derived from a mutable count or a submit-time flag.
+
+### Collective backend
+
+`CollectiveBackend` (`collective_backend.py`) is the first *collective*
+`OuterSyncBackend` — the other single-host DDP-alternative path. Every worker is
+an **independent DiLoCo replica** (its own data shard, no per-step DDP gradient
+all-reduce) sharing one `torch.distributed` process group. `runs_outer_optimizer`
+is `"replicated"`: each round, every rank `all_reduce(SUM)`s its raw
+pseudo-gradient in a fixed name order, divides by the group size to get the mean,
+sets it as the `.grad` on a private CPU fp32 master `ParameterList`, and steps an
+**identical outer optimizer** — reproducing `_apply_outer_optimizer` exactly. The
+stepped master is the new global; because every rank reduced the same inputs and
+stepped an identical optimizer over identical weights, the results are
+bit-identical across ranks, so `synchronize` returns them **without a result
+broadcast** (a `broadcast_result` flag is a one-line safety valve). `join` has
+rank 0 load the init checkpoint and broadcast it so every replica starts
+identical — the precondition for the replicated step staying in lockstep. The
+collective runs on the group's native device (CUDA for NCCL, the NVLink fast
+path; CPU for gloo); the master + optimizer stay on CPU.
+
+The backend borrows its process group from the launcher and never creates or
+destroys one. That group is the **`diloco` axis of a device mesh**:
+`ForgatherParallelDims` (`distributed_mesh.py`) splits the torchrun world into a
+`(diloco, inner)` mesh (`init_device_mesh((diloco, inner), ("diloco",
+inner_axis))`), and `DistributedEnvironment._apply_diloco_split` (driven by
+`DILOCO_REPLICATE`) reports the **inner** view (`world_size`/`rank`) to the
+trainer — so the trainer's per-step collectives span one replica only — while
+exposing `diloco_group`/`diloco_rank`/`diloco_size` (and, for `inner > 1`,
+`inner_mesh`/`inner_group`) for the `DiLoCoCallback._make_collective_backend` to
+hand the backend. With `inner == 1` each replica is a single device and the
+trainer sees `world_size == 1`. With `inner > 1` and `DILOCO_INNER_AXIS=
+pipeline_parallel` the replica is itself a multi-rank **pipeline** — see *Pipeline
+composition* below. Data-parallel inner (`diloco × DDP/FSDP`) is rejected at the
+split for now (DiLoCo largely replaces DDP); the guard stays until that
+composition lands. Modeled on torchtitan's `ParallelDims`.
+
+`fault_tolerant` is `False` (a dead peer hangs the all-reduce — quorum/skip-step
+is a follow-up) and `registers_with_coordinator` is `False` (each replica
+registers separately for the coordinator's diagnostics; the tensor path is
+off-server). The worker treats a replicated backend as **symmetric**: every rank
+is its own leader (like a pipeline rank), computes its own pseudo-gradient, and
+participates in the all-reduce — the leader-only sync + post-sync DDP broadcast is
+skipped. Per-replica identity (output dir, run logs, work-unit data shard, the
+distinct worker-id) all derive from one source: the torchrun entrypoint rewrites
+`DILOCO_WORKER_ID` to `{base}_r{diloco_rank}` (`diloco_apply_collective_worker_id`)
+before the config is preprocessed. Selected by `DILOCO_BACKEND=collective` +
+`DILOCO_REPLICATE`; the model must not be DDP-wrapped (with `inner == 1` the
+trainer sees `world_size == 1` and never wraps; the callback also fails loud on a
+`DistributedDataParallel` model).
+
+#### Pipeline composition (`diloco × pipeline`)
+
+With `DILOCO_INNER_AXIS=pipeline_parallel` the mesh is `(diloco=R,
+pipeline_parallel=P)` over one torchrun world of `R×P` ranks: each replica is a
+`P`-rank pipeline, and the `R` replicas at the same pipeline position form a
+`diloco` sub-group. Rank `diloco_idx*P + pp_idx` therefore sits in pipeline
+`diloco_idx` at stage `pp_idx`; its `diloco_group` strides across replicas
+(`[pp_idx, P+pp_idx, 2P+pp_idx, …]`) while its `inner_group` is the contiguous
+per-replica pipeline (`[diloco_idx*P … diloco_idx*P + P-1]`).
+
+The pipeline trainer consumes the **inner** sub-mesh: `_init_distributed` takes
+`self.dist.inner_mesh`/`inner_group` as its `self.mesh`/`self.pp_group` when the
+split is active, and every pipeline-internal collective (stage send/recv, the
+loss/token/stop relays, gradient-norm all-reduce, the throughput all-gather)
+targets `group=self.pp_group` with group-local `group_src`/`group_dst`/
+`group_peer` ranks — so a pipeline runs entirely within its replica and never
+crosses into another. The dataloader dispatcher is unchanged from a plain pipeline
+run: it broadcasts within the inner pipeline (`dp_mesh_dim=None` over the inner
+sub-mesh). The diloco axis is **not** a dataloader dimension — per-replica data
+divergence is owned by the DiLoCo work-unit dispatch at the dataset level (keyed
+on the per-replica `DILOCO_WORKER_ID`, `{base}_r{diloco_rank}`), so each replica
+iterates a distinct shard while its `P` pipeline ranks share it.
+
+Each pipeline rank owns only its parameter **slice** (`PipelineParamView`) and
+all-reduces *that slice* across its `diloco` sub-group — the outer step runs
+per-slice, in parallel across the `P` positions, and the union is the full model.
+`CollectiveBackend.join` filters the rank-0 init broadcast to the slice names the
+worker advertises in `worker_info["param_shapes"]`, so a pipeline rank's master
+covers exactly the names it reduces (for `inner == 1` that is the whole model, a
+no-op filter). The combined worker id composes the two id rules: the entrypoint
+rewrite gives the per-replica base `{base}_r{R}`, and the callback's pipeline path
+appends `_pp{P}`, yielding `R×P` distinct coordinator cells grouped by
+`group_id={base}_r{R}`. Selected by `DILOCO_BACKEND=collective` +
+`DILOCO_REPLICATE=R` + `DILOCO_INNER_AXIS=pipeline_parallel`, torchrun
+`--nproc-per-node = R×P`.
+
 ---
 
 ## Threading Model
@@ -259,12 +606,41 @@ The server uses `ThreadingHTTPServer` which spawns a new daemon thread for each
 incoming HTTP request. This is required because in synchronous mode, multiple
 worker requests block concurrently waiting at the barrier.
 
+`run()` serves on a background thread and blocks the main thread on an event;
+SIGTERM/SIGINT just set that event. All stop paths — the signal handlers,
+`/control/shutdown`, `forgather diloco shutdown`, **and a token-budget stop**
+(see below) — converge on `graceful_shutdown()`, which relays `save_and_stop`
+to every worker, then keeps serving while they finish (including any in-flight
+sync round), checkpoint, and deregister. Serving during the drain is essential:
+a worker parked on the sync barrier would deadlock if submissions stopped being
+accepted; as each worker leaves, the barrier's expected set shrinks via the
+normal worker-death path. Once the roster is empty (or a timeout elapses) it
+saves state and stops. A re-entrancy guard makes it idempotent so the signal and
+endpoint paths converge on one run.
+
+When the token budget is reached, `_maybe_trigger_token_budget` relays
+`save_and_stop` and (under the real server lifecycle, `_auto_shutdown_on_budget`
+set by `run()`) kicks off `graceful_shutdown()` on a background thread so the
+**server owns its own drain-then-exit**. Without this the server would keep
+serving until an *external* SIGTERM from the scheduler/harness, and that teardown
+can race the workers: if the process exits before they finish stopping and
+deregistering, they are orphaned — and a reused port (the next arm's server) then
+404s their heartbeats, the failure mode the worker orphan self-exit also guards.
+
+Each heartbeat that advances the aggregate appends a `(monotonic, total_tokens)`
+sample to an in-memory ring (`_record_token_sample`, only when a budget is set).
+`_token_progress()` reports completed/budget, the clamped fraction, a rolling
+tokens/sec over a recent window (`_rolling_token_rate`, ~5 min — wide because
+heartbeats are ~30 s apart) and an ETA, surfaced in `/status` as `token_progress`
+for the webui progress bar and the `forgather diloco status` line. It's a live
+gauge (in-memory, resets on restart), not persisted state.
+
 **Critical locking:**
 
 | Lock | Protects | Used by |
 |------|----------|---------|
 | `_sync_cond` (Condition) | `_pending_pseudograds`, `_completed_rounds`, `_fragment_pending`, `_fragment_rounds`, `_completed_fragment_rounds` | Sync submit, fragment sync submit |
-| `_async_lock` (Lock) | All async state, global param reads/writes in async mode | Async submit, async fragment submit, register (async), get_global_params (async) |
+| `_async_lock` (RLock) | All async state (incl. DN + grace), global param reads/writes in async mode | Async submit, async fragment submit, register (async), get_global_params (async) |
 | `_workers_lock` (Lock) | `_workers` dict | All handlers that read/update worker info |
 
 **Lock ordering** (always acquire in this order to avoid deadlocks):
@@ -272,10 +648,12 @@ worker requests block concurrently waiting at the barrier.
 1. `_sync_cond` or `_async_lock` (never both at once)
 2. `_workers_lock` (acquired inside the above)
 
-In sync mode, `_sync_cond` is used as a Condition (with `wait`/`notify_all`),
-not just a lock. In async mode, `_async_lock` is a simple `Lock` (no wait
-needed). The two modes are mutually exclusive; the server either uses
-`_sync_cond` or `_async_lock`, never both for the same submission type.
+In sync mode, `_sync_cond` is used as a Condition (with `wait`/`notify_all`).
+In async mode, `_async_lock` is a **reentrant** `RLock`: the grace window's
+`_grace_cond` is bound to it and the apply path's periodic `save_state` re-enters
+it on the same thread, so it must be reentrant. The two modes are mutually
+exclusive; the server either uses `_sync_cond` or `_async_lock`, never both for
+the same submission type.
 
 ### Server health monitor thread
 
@@ -287,6 +665,29 @@ the current time, and calls `_handle_worker_death()` for any worker that
 exceeds the timeout. The health monitor is started in `start()` / `run()` and
 stopped in `stop()`.
 
+**Quorum gate (`min_workers`).** The group never takes an outer step with fewer
+than `min_workers` contributors — at startup before everyone has joined, or after
+a drop. Falling below quorum **pauses** the run; it does **not** abort it. The
+mechanism:
+
+- The heartbeat response carries `below_min_workers` (`num_registered <
+  min_workers`). The worker reads it and, at its next sync point, **idles**
+  (`_quorum_blocked`) instead of syncing or training ahead — GPU parked, no
+  garbage gradients. It keeps heartbeating and polls its stop flag, so a
+  `save_and_stop`/`abort` breaks the idle immediately: the pause is never a hard,
+  unkillable block.
+- Server-side belt: the sync barrier only applies a round when the contributor
+  count is `>= min_workers` (`_handle_submit_sync` / `_handle_submit_fragment_sync`),
+  so a worker that submitted just before a drop can't drive a partial outer step
+  — it parks on the barrier instead, and the barrier wait breaks on
+  `_shutting_down` (woken by `graceful_shutdown`) so it stays cleanly stoppable.
+  Async permits an extra step to slip through as a worker drops; sync does not.
+
+The pause is **recoverable**: a replacement worker (or lowering `min_workers`)
+restores quorum, `below_min_workers` clears on the next heartbeat, and the idling
+workers resume. `_handle_worker_death` keeps the `num_workers = max(min_workers,
+remaining)` floor but takes no other action — no `save_and_stop`, no kill.
+
 ### Worker threads
 
 The worker has up to two background threads:
@@ -296,6 +697,16 @@ The worker has up to two background threads:
    (default: 30s). Stopped via `_heartbeat_stop` Event. When DyLU is enabled,
    the worker also reads back `recommended_sync_every` from the heartbeat
    response and adjusts its `sync_every`.
+
+   **Orphan self-exit.** If the server replies `HTTP 404 ... not registered`,
+   this worker was dropped (e.g. a token-budget stop tore the server down and a
+   new arm's server reused the port). After `_orphan_strike_threshold` (3)
+   *consecutive* such replies — transient failures like a connection refusal
+   reset the count, tolerating a brief server restart — the worker hard-exits
+   (`os._exit`) to free its GPU rather than spin forever re-registering into a
+   possibly-foreign server. The discriminator (`_is_orphan_heartbeat_error`)
+   matches only `HTTP 404` *and* the "not registered" phrase, so an unrelated
+   404 or a 5xx never trips the exit.
 
 2. **Fragment inflight thread** (streaming mode only): submits one fragment's
    pseudo-gradients to the server in the background. At most one inflight thread
@@ -353,14 +764,18 @@ Staleness is logged but not currently used for weighting or rejection.
 
 ### Delayed Nesterov (DN)
 
-A server-side strategy for async mode. When `dn_buffer_size > 0`:
+A server-side strategy for async mode that delays the outer Nesterov momentum
+(Liu et al. 2024, arXiv:2401.09135, Algorithm 3, `c=0`). When `dn_buffer_size = N > 0`:
 
-- **Intermediate submissions** (buffer not full): Apply direct gradient descent
-  `param -= lr * grad` without calling the optimizer (no momentum update)
-- **Buffer-full submissions** (every N-th): Average the buffer, set as `.grad`,
-  call `outer_optimizer.step()` (full momentum update), clear buffer
+- **Every submission**: apply an immediate, momentum-free descent step
+  `param -= lr * grad / N` and accumulate the running sum `Delta += grad`.
+- **Every N-th submission**: refresh the delayed momentum `m <- beta*m + Delta/N`,
+  apply `param -= lr * beta * m`, and reset `Delta`.
 
-This prevents momentum from tracking stale individual worker directions.
+Only the running sum `Delta` and the momentum `m` are kept (O(model), not
+O(N x model)). For `N = 1` this is exactly the plain Nesterov outer step. This
+prevents momentum from tracking the direction of stale individual worker
+submissions while still accelerating over the N-submission window.
 
 ### Dynamic Local Updates (DyLU)
 
@@ -374,6 +789,31 @@ Workers report `steps_per_second` in heartbeats. The server computes the
 recommended sync interval proportional to the worker's relative speed and returns
 it in the heartbeat response. Workers that opt in (`dylu=True`) adjust their
 `sync_every` accordingly.
+
+### Grace Period
+
+When `grace_period > 0` (async only), `_handle_submit_grace` replaces the
+immediate apply: it is a **soft barrier with a wall-clock timeout** layered on the
+async path, reusing the synchronous barrier's shape (an epoch counter, a
+per-epoch results dict, timed waits, `notify_all`).
+
+- A submission parks in `_grace_pending` and the HTTP handler thread waits. The
+  deadline is `_grace_tau_sync + grace_period`, where `_grace_tau_sync` is the
+  **earliest** arrival — it only ever moves earlier, so a steady trickle of
+  arrivals cannot push the window out forever; it provably closes.
+- Exactly one parked thread (`_grace_driver_running`) owns the deadline wait and
+  triggers `_flush_grace_window`; the window also short-circuits when all live
+  workers have submitted. The flush aggregates the batch into one mean
+  pseudo-gradient, applies **one** outer step (`_apply_async_pseudograd`,
+  `submission_count = len(batch)`), snapshots the post-step params into
+  `_grace_results[epoch]`, bumps the epoch, and releases all waiters.
+- The grace `Condition` shares the `_async_lock` **RLock**, so the flush's
+  periodic `save_state` re-entry is safe (the same property the DN apply relies
+  on). Worker death (`_handle_worker_death`) and `stop()` notify the condition so
+  a parked batch never strands.
+- Layering: the grace period aggregates *within* a round; **one grace batch is
+  one DN tick** (DN delays momentum *across* rounds). Batch-size stats are on
+  `/status`.
 
 ---
 
@@ -481,507 +921,3 @@ first param group for use in DN direct gradient steps
 (`param -= lr * grad`). This assumes a single learning rate. If different
 parameter groups have different LRs, DN would need modification.
 
----
-
-## Lifecycle and Data Flow
-
-### Full sync round (synchronous, no fragments)
-
-```
-Worker                                  Server
-  |                                       |
-  |-- register(worker_id, info) --------->|  POST /register
-  |<--- global_params (torch.save) -------|
-  |                                       |
-  | [save CPU snapshot of global params]  |
-  | [train for sync_every steps]          |
-  |                                       |
-  | [compute pseudograds on CPU]          |
-  | [cast to bf16 if enabled]             |
-  |                                       |
-  |-- submit_pseudograd(wid, pgs) ------->|  POST /submit_pseudograd
-  |                                       |  [store in _pending_pseudograds]
-  |                                       |  [wait at barrier...]
-  |                                       |  [all workers submitted]
-  |                                       |  [average pseudograds]
-  |                                       |  [set as .grad on _param_list]
-  |                                       |  [outer_optimizer.step()]
-  |<--- updated global_params ------------|
-  |                                       |
-  | [copy global params to model (GPU)]   |
-  | [save new CPU snapshot]               |
-  | [reset _local_step = 0]              |
-  | [continue training...]               |
-```
-
-### Streaming sync round (3 fragments)
-
-```
-Worker                                  Server
-  |                                       |
-  | [train 200 steps]                    |
-  |                                       |
-  | [compute frag 0 pseudograds, CPU]    |
-  | [launch background thread]           |
-  |    |-- submit_fragment(wid, 0, pgs)->|  POST /submit_fragment_pseudograd
-  |    |                                  |  [barrier for frag 0]
-  |    |                                  |  [apply outer opt to frag 0 params]
-  | [train 200 steps]                    |
-  |    |<-- frag 0 updated params -------|
-  |                                       |
-  | [join bg thread, apply frag 0 result]|
-  | [compute frag 1 pseudograds]         |
-  | [launch background thread]           |
-  |    |-- submit_fragment(wid, 1, pgs)->|
-  | [train 200 steps]                    |
-  |    |<-- frag 1 updated params -------|
-  |                                       |
-  | [join bg thread, apply frag 1 result]|
-  | [compute frag 2 pseudograds]         |
-  | [launch background thread]           |
-  |    |-- submit_fragment(wid, 2, pgs)->|
-  | [train 200 steps (next round)]      |
-  |    |<-- frag 2 updated params -------|
-  | ...                                   |
-```
-
-### Worker startup (`start()` / `__enter__`)
-
-1. Send registration request to server
-2. Receive global parameters from server
-3. Copy global params into model (`_apply_global_params`)
-4. Save CPU snapshot (`_save_global_params_snapshot`)
-5. Register optimizer post-step hook
-6. Start heartbeat thread if `heartbeat_interval > 0` (default: 30s)
-
-### Worker shutdown (`stop()` / `__exit__`)
-
-1. Wait for any in-flight fragment to complete
-2. Stop heartbeat thread
-3. Remove optimizer hooks
-4. Send deregistration request to server
-
----
-
-## Fault Tolerance
-
-The system handles four fault scenarios: worker death, dynamic joining, worker
-reconnection after transient failures, and server restart recovery.
-
-### Worker death detection
-
-The `HealthMonitor` (in `health.py`) runs a background daemon thread on the
-server. Every `check_interval` seconds (default: `heartbeat_timeout / 3`) it
-scans all registered workers:
-
-```
-for each worker in _workers:
-    if now - worker.last_heartbeat > heartbeat_timeout:
-        server._handle_worker_death(worker_id)
-```
-
-Workers update `last_heartbeat` via the `/heartbeat` endpoint. The heartbeat
-thread runs unconditionally on workers when `heartbeat_interval > 0` (default
-30s), regardless of DyLU setting.
-
-### Worker death handling (`_handle_worker_death`)
-
-When a worker is declared dead (by HealthMonitor or explicit deregistration):
-
-```
-1. Acquire _sync_cond -> _workers_lock (lock ordering preserved)
-2. Remove worker from _workers registry
-3. Increment _total_worker_deaths
-4. Update num_workers = max(min_workers, remaining)
-5. Remove worker's pending pseudo-gradients (if any)
-6. Remove worker from _round_expected_workers set
-
-7. Re-evaluate full-model sync barrier:
-   - expected = len(_round_expected_workers)
-   - if submitted >= expected: apply outer optimizer, complete round
-
-8. Re-evaluate per-fragment barriers (for each active fragment):
-   - Remove dead worker's fragment submission
-   - If remaining submissions satisfy expected count: apply and complete
-
-9. notify_all() to wake waiting threads
-```
-
-This ensures that a worker dying mid-sync doesn't deadlock the remaining
-workers. The barrier dynamically adjusts to the reduced worker count.
-
-**`min_workers` floor:** The `num_workers` field never drops below
-`min_workers` (default 1). This prevents a scenario where all workers die and
-the barrier releases with zero submissions.
-
-### Dynamic worker joining
-
-New workers can register at any time via `/register`. The registration handler:
-
-1. If `_round_expected_workers` already exists (mid-round), the new worker is
-   **not** added to it. The new worker participates starting the next round.
-2. If more workers register than the current `num_workers`, `num_workers` is
-   increased to accommodate them.
-3. The new worker receives the current global parameters and begins local
-   training immediately.
-
-This design prevents a new worker from blocking the current round's barrier
-(which would deadlock because existing workers already have the expected count
-computed).
-
-### Worker reconnection
-
-Workers handle transient connection failures via retry with reconnection:
-
-```python
-# In _sync() - retry loop
-for attempt in range(max_sync_retries + 1):
-    try:
-        new_global = client.submit_pseudogradients(worker_id, pseudograds)
-        break
-    except ConnectionError:
-        if attempt < max_sync_retries:
-            sleep(retry_delay)  # exponential backoff: 2s, 4s, 8s, ...
-            retry_delay *= 2
-            self._reconnect()   # re-register, get fresh global params
-            pseudograds = self._compute_pseudogradients()  # recompute
-        else:
-            # Skip this sync round, continue training
-```
-
-The `_reconnect()` method re-registers the worker with the server, receives
-the current global parameters, and updates the local snapshot. This handles:
-
-- **Server restart:** Server comes back with saved state, worker re-registers
-  and gets the latest global params.
-- **Network partition:** Temporary disconnection resolves, worker re-registers.
-- **Worker eviction:** If the server's HealthMonitor evicted this worker,
-  re-registration adds it back.
-
-After reconnection, pseudo-gradients are recomputed against the new global
-params snapshot to avoid stale deltas.
-
-### Client tensor retry
-
-The `DiLoCoClient._request_tensor()` method accepts an optional `retries`
-parameter. When set (used by internal reconnection logic), failed tensor
-requests are retried with exponential backoff before raising `ConnectionError`.
-By default (retries=0), tensor requests fail immediately (they are large,
-stateful payloads where blind retry is not always appropriate).
-
-### Interaction with async mode
-
-In async mode, there is no barrier to deadlock, so worker death is less
-critical. The `_handle_worker_death()` method still removes the worker from the
-registry and adjusts `num_workers`. The HealthMonitor runs identically in both
-modes.
-
-### Status monitoring
-
-The `/status` endpoint includes fault tolerance fields:
-
-- `heartbeat_timeout`: configured timeout value
-- `min_workers`: configured minimum workers
-- `total_worker_deaths`: cumulative death count
-
-Worker `sync_metrics` include `sync_retries` and `reconnections` counters.
-
----
-
-## Server State Persistence
-
-`save_state(path)` saves a dict via `torch.save`:
-
-```python
-{
-    "global_params": Dict[str, Tensor],    # Current global parameters
-    "outer_optimizer": optimizer.state_dict(),
-    "sync_round": int,
-    "num_workers": int,
-    "param_names": List[str],
-    "async_mode": bool,
-    "total_submissions": int,
-}
-```
-
-`load_state(path)` restores parameters and optimizer state. Note that
-`weights_only=False` is used for loading because the optimizer state dict
-contains non-tensor values.
-
-Automatic save: when `save_dir` is set, the server saves every
-`save_every_n_rounds` sync rounds. Two files are written: a versioned file
-(`diloco_server_state_round{N}.pt`) and a `diloco_server_state_latest.pt`
-symlink.
-
-**Fragment state is not persisted.** Fragment round counters and pending
-submissions are transient. After a server restart, workers should re-register
-and start a fresh sync cycle.
-
----
-
-## CLI Layer
-
-### diloco_args.py
-
-Builds the argument parser with three subcommands: `server`, `status`, `worker`.
-The parser is created by `create_diloco_parser(global_args)` which is called
-from `fgcli.py`.
-
-### diloco.py
-
-`diloco_cmd(args)` dispatches to `_server_cmd`, `_status_cmd`, or `_worker_cmd`.
-
-**`_worker_cmd`** does not create a `DiLoCoWorker` directly. Instead, it sets
-environment variables and spawns a subprocess running `forgather train`:
-
-```
-DILOCO_SERVER       -> server address
-DILOCO_SYNC_EVERY   -> sync interval
-DILOCO_BF16_COMM    -> "0" or "1"
-DILOCO_DYLU         -> "0" or "1"
-DILOCO_HEARTBEAT_INTERVAL -> seconds
-DILOCO_NUM_FRAGMENTS -> number of fragments
-DILOCO_WORKER_ID    -> optional worker ID
-```
-
-The training script reads these environment variables and constructs a
-`DiLoCoWorker` internally. This keeps the CLI layer thin and avoids
-reimplementing training logic.
-
----
-
-## Testing
-
-### Test organization
-
-| File | Focus | Approach |
-|------|-------|----------|
-| `test_server.py` | Outer optimizer math, serialization | Direct method calls, no HTTP |
-| `test_server_client.py` | HTTP round-trip | Real `ThreadingHTTPServer`, real `DiLoCoClient` |
-| `test_worker.py` | Pseudo-gradient computation, hook lifecycle | Full server + worker integration |
-| `test_async.py` | Async mode, DN momentum, DyLU | Multi-threaded workers against real server |
-| `test_streaming.py` | FragmentManager, fragment endpoints, streaming worker | Unit + integration |
-| `test_fault_tolerance.py` | Health monitor, worker death, barrier release, reconnection | Unit + integration |
-
-### Test patterns
-
-**Server fixture:** Most integration tests create a `DiLoCoServer` with
-`start()` (background thread), run their test, then `stop()` the server. The
-server auto-selects a port to avoid conflicts.
-
-**TinyModel:** Tests use minimal models (2 `nn.Linear` layers, dim=4-8) to keep
-tests fast. The model is the same one used to initialize the server, ensuring
-parameter names match.
-
-**Simulated training:** Tests simulate training by directly modifying model
-parameters (`p.data.sub_(0.01)`) or running `optimizer.step()` with synthetic
-gradients. No actual data loading or forward passes.
-
-**Multi-worker sync:** Tests spawn multiple workers as separate threads or
-sequential submissions to the same server. For synchronous tests, threading is
-required because each worker's `submit_pseudogradients` blocks until all workers
-have submitted.
-
-### Running tests
-
-```bash
-# All DiLoCo tests (102 tests)
-pytest tests/unit/ml/diloco/ -v
-
-# By phase
-pytest tests/unit/ml/diloco/test_server.py tests/unit/ml/diloco/test_server_client.py tests/unit/ml/diloco/test_worker.py -v  # Phase 1 (32)
-pytest tests/unit/ml/diloco/test_async.py -v               # Phase 2 (18)
-pytest tests/unit/ml/diloco/test_streaming.py -v            # Phase 3 (25)
-pytest tests/unit/ml/diloco/test_fault_tolerance.py -v      # Phase 4 (27)
-
-# Quick smoke test
-pytest tests/unit/ml/diloco/test_server.py::TestOuterOptimizer::test_single_worker_outer_step -v
-```
-
----
-
-## Troubleshooting
-
-### Worker hangs at sync (synchronous mode)
-
-**Symptom:** One or more workers block at `submit_pseudogradients` for a long
-time.
-
-**Cause:** The server barrier waits for all expected workers to submit. If a
-worker crashes and health monitoring is disabled (or timeout is too long), the
-remaining workers wait until the 600-second HTTP timeout.
-
-**Diagnosis:**
-1. Check server status: `forgather diloco status --server host:port`
-2. Look at `pending_submissions` in the response. If it lists some workers but
-   not all, a worker has failed to submit.
-3. Check `total_worker_deaths` to see if the HealthMonitor has already
-   evicted the dead worker.
-4. Check server logs for health monitor warnings.
-
-**Mitigation:** Ensure `--heartbeat-timeout` is set (default: 120s). The
-HealthMonitor will detect dead workers and release the barrier within
-approximately one timeout period. The `min_workers` setting prevents the
-system from continuing with zero workers.
-
-### Server port already in use
-
-**Symptom:** `OSError: [Errno 98] Address already in use`
-
-**Cause:** Previous server didn't shut down cleanly (socket in TIME_WAIT).
-
-**Fix:** Either wait ~60 seconds, use a different port, or set
-`SO_REUSEADDR` (not currently done). When `port=None`, the server
-auto-selects an available port starting at 8512.
-
-### Pseudo-gradients all zeros
-
-**Symptom:** Training makes no progress, global params don't change.
-
-**Cause:** The worker model isn't actually training (no gradients flowing).
-
-**Diagnosis:** Check `_local_step` is incrementing. Check that `_sync()` is
-being called (look for "starting sync" log messages). Check that the optimizer
-hook is installed (verify `len(diloco._hooks) > 0`).
-
-### BFloat16 precision issues
-
-**Symptom:** Numerical differences after sync, especially with very small
-parameter values.
-
-**Cause:** BFloat16 has ~3 digits of precision. Very small pseudo-gradients
-(difference between global and local params) may be rounded to zero.
-
-**Mitigation:** Disable bf16 communication with `--no-bf16` or
-`bf16_comm=False`. This doubles bandwidth usage.
-
-### Fragment sync deadlock
-
-**Symptom:** Workers hang when using `--num-fragments > 1` in sync mode.
-
-**Cause:** Per-fragment barriers require all workers to submit the same fragment
-in the same round. If workers have different `sync_every` values (e.g., from
-DyLU) or different `num_fragments`, their fragment schedules won't align.
-
-**Requirement:** All workers in synchronous fragment mode must use the same
-`sync_every` and `num_fragments`.
-
-### Async staleness drift
-
-**Symptom:** Training loss oscillates or diverges in async mode.
-
-**Diagnosis:** Check staleness values in server logs. Staleness > 5-10 may
-indicate that pseudo-gradients are too stale to be useful.
-
-**Mitigation:**
-1. Enable DN momentum (`--dn-buffer-size N` where N = num_workers)
-2. Enable DyLU to equalize submission rates
-3. Increase `sync_every` so each submission is more meaningful
-
-### Memory: server accumulates state
-
-**Symptom:** Server memory grows over time.
-
-**Cause:** `_completed_rounds` and `_completed_fragment_rounds` cache results.
-These are pruned to keep only 2 most recent entries per round/fragment, but if
-many fragments are in play, the cache can grow.
-
-**Check:** In practice, cache entries are `O(num_fragments)` dicts of parameter
-tensors. For a 1B model with 7 fragments, each entry is ~4 GB (float32). The
-cache holds at most 2 entries per fragment, so worst case is
-`2 * 7 * 4 GB = 56 GB`. For large models, consider reducing num_fragments.
-
----
-
-## Extension Points
-
-### Adding a new outer optimizer
-
-Pass a custom factory function:
-
-```python
-server = DiLoCoServer(
-    model_state_dict=sd,
-    num_workers=2,
-    outer_optimizer_factory=lambda p: torch.optim.Adam(p, lr=0.001),
-)
-```
-
-The server calls `factory(self._param_list.parameters())` once at init. The
-optimizer's `state_dict` is included in saves/loads automatically.
-
-For CLI support, modify `_server_cmd` in `diloco.py` to add new `--outer-*`
-flags and build the factory accordingly.
-
-### Adding a new server endpoint
-
-1. Add a handler method `_handle_foo(self, handler)` on `DiLoCoServer`
-2. Register it in `DiLoCoRequestHandler.do_POST` or `do_GET` (in
-   `_create_handler()`)
-3. Add a corresponding method on `DiLoCoClient` using `_request_json` or
-   `_request_tensor`
-
-### Adding new communication compression
-
-Currently, bf16 casting happens in the worker (`_compute_pseudogradients`). To
-add quantization (e.g., int8, sparse encoding):
-
-1. Modify `_compute_pseudogradients` to apply the compression
-2. Modify the server's deserialization to decompress
-3. Alternatively, implement as a custom serialization format that replaces
-   `torch.save` payloads with a compressed format
-
-### Integrating with Forgather callbacks
-
-A future callback integration would:
-
-1. Create a `DiLoCoCallback` implementing `TrainerCallback`
-2. In `on_train_begin`: create and start `DiLoCoWorker`
-3. In `on_train_end`: stop the worker
-4. In `on_log`: report `diloco.sync_metrics` to the logger
-
-The `DiLoCoWorker` context manager and optimizer hook design makes this
-straightforward -- the callback just manages the worker lifecycle.
-
-### Adding P2P allreduce (replacing server)
-
-The current architecture is client-server. To add peer-to-peer allreduce:
-
-1. Create a new sync backend (e.g., `allreduce.py`) that replaces
-   `DiLoCoClient.submit_pseudogradients` with a collective allreduce
-2. The `DiLoCoWorker` would accept a backend abstraction instead of a
-   `DiLoCoClient` directly
-3. The outer optimizer would run on each worker locally (all workers compute the
-   same average pseudo-gradient, so they'd arrive at the same global params)
-
----
-
-## Known Limitations
-
-1. **Single-threaded outer optimizer.** The server applies the outer optimizer
-   step in the HTTP handler thread. For very large models, this could delay
-   response time.
-
-2. **Fragment split by parameter count, not size.** Two fragments may have very
-   different total tensor sizes if parameter dimensions vary (e.g., embedding
-   layer vs attention layers). A size-balanced split would improve streaming
-   overlap.
-
-3. **No gradient compression beyond bf16.** Int8, sparse, or top-k compression
-   could further reduce bandwidth for larger models.
-
-4. **DN direct gradient step uses single LR.** The `_outer_lr` is extracted
-   from the first param group. Multiple param groups with different LRs would
-   need per-group direct steps.
-
-5. **No per-worker weighting.** All workers' pseudo-gradients are equally
-   averaged. Workers with more data or better hardware could be weighted
-   proportionally.
-
-6. **`ThreadingHTTPServer` scalability.** One thread per request is fine for
-   2-10 workers but would need replacement (asyncio, gRPC) for hundreds.
-
-7. **No fragment-level reconnection.** Worker reconnection (`_reconnect()`)
-   re-registers and fetches full global params. If a streaming sync was
-   in-flight when the connection dropped, the fragment result is lost and the
-   fragment re-syncs from scratch on the next cycle.

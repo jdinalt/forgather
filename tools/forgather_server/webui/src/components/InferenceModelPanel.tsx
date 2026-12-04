@@ -1,7 +1,13 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
-import { api, Job } from "../api";
+import {
+  api,
+  ClusterInferenceServer,
+  InferenceServerUser,
+  Job,
+} from "../api";
+import { useDemoMode } from "../demoMode";
 import {
   GenerationParams,
   ModelEntry,
@@ -9,11 +15,31 @@ import {
   checkServer,
   listModels,
 } from "../inference-client";
+import { AddInferenceServerModal } from "./AddInferenceServerModal";
 import { DEFAULT_GENERATION_PARAMS, InferenceState } from "./InferencePanel";
 
 interface Props {
   state: InferenceState;
   setState: (fn: (prev: InferenceState) => InferenceState) => void;
+  /** Cross-section pre-select from the Jobs view: when the key flips
+   *  the panel finds the matching picker row and selects it (same
+   *  path as a manual click). Carries both ``jobId`` and ``baseUrl``
+   *  because the picker row's id differs by mode: single-node picker
+   *  rows key on the local JobRecord ``j.id``, while cluster mode
+   *  uses ``server_id_for(base_url)``. Matching by URL works in
+   *  both modes; jobId is checked first as a fast path for the
+   *  single-node case. If the row isn't available yet (cluster gate
+   *  resolving, jobs poll not yet refreshed) the effect retries
+   *  each time pickerRows updates until it finds one or the pending
+   *  entry is cleared upstream. */
+  pendingServerPick?: {
+    jobId: string;
+    baseUrl: string;
+    key: number;
+  } | null;
+  /** Called once the matching row was found + selected, so App can
+   *  clear pending state. */
+  onServerPickConsumed?: () => void;
 }
 
 interface HealthState {
@@ -24,14 +50,41 @@ interface HealthState {
   message?: string;
 }
 
-export function InferenceModelPanel({ state, setState }: Props) {
+export function InferenceModelPanel({
+  state,
+  setState,
+  pendingServerPick,
+  onServerPickConsumed,
+}: Props) {
+  const demoMode = useDemoMode();
   const [showAdvanced, setShowAdvanced] = useState(false);
   // Token field defaults to masked. Operators frequently want to copy
   // the token out and paste it into a curl / external client, so we
   // expose a Show toggle (and a Copy button) rather than make them
-  // fight a hidden field.
+  // fight a hidden field. Demo mode forces masked + hides the toggle.
   const [showAuthToken, setShowAuthToken] = useState(false);
+  const tokenMaskedInUi = demoMode || !showAuthToken;
+  // Latched while a user-server token reveal is in flight so the
+  // Show/Copy buttons can render a spinner glyph and disable
+  // themselves against a double-click.
+  const [revealingToken, setRevealingToken] = useState(false);
   const [health, setHealth] = useState<HealthState>({ kind: "unknown" });
+  // User-added inference-server registry. The Add modal opens on
+  // "+ Add server"; rows render in their own section below the
+  // running-servers list and clicking one fills baseUrl + token
+  // exactly like a running-server pick.
+  const [addServerOpen, setAddServerOpen] = useState(false);
+  // Which row was last picked. Disambiguates selection when a
+  // user-registered URL coincides with a spawned/cluster server's URL
+  // (e.g. register your local vLLM, later spawn a forgather inference
+  // job on the same port) — without this, both rows would render
+  // selected because URL string equality matches both. Cleared when
+  // the operator edits the URL field directly.
+  const [pickedRow, setPickedRow] = useState<
+    | { kind: "running"; id: string }
+    | { kind: "user"; id: string }
+    | null
+  >(null);
   const qc = useQueryClient();
   // Name of the last-loaded/saved preset, so Save defaults to overwriting
   // it and Delete has an obvious target. "" = no preset in play (fresh /
@@ -100,32 +153,106 @@ export function InferenceModelPanel({ state, setState }: Props) {
     setActivePreset("");
   };
 
-  // Shared Jobs query — same key the GPU / Jobs / Models panels use, so
-  // TanStack Query serves this from the already-polling cache.
+  // Cluster-mode detection — same pattern DatasetsPanel uses. TanStack
+  // dedups by queryKey so this shares cache with App.tsx's gate query.
+  const clusterSelfQ = useQuery({
+    queryKey: ["cluster-self"],
+    queryFn: api.getClusterSelf,
+    refetchInterval: 30000,
+  });
+  // ``isFetched`` rather than ``!!data`` so the picker can wait for
+  // the cluster gate to resolve. Without this, ``clusterActive`` is
+  // briefly ``false`` (data is undefined during the first fetch),
+  // the local-jobs query fires, the picker shows local-only rows,
+  // and then swaps to the cluster set when the gate resolves — a
+  // visible flicker on every load.
+  const clusterGateResolved = clusterSelfQ.isFetched;
+  const clusterActive = !!clusterSelfQ.data;
+
+  // Local-jobs query (single-node setups). Only enabled once we've
+  // confirmed the cluster gate is NOT active, so cluster masters
+  // never see the local-only intermediate state.
   const jobsQ = useQuery({
     queryKey: ["jobs", false],
     queryFn: () => api.listJobs(false),
     refetchInterval: 5000,
+    enabled: clusterGateResolved && !clusterActive,
   });
 
-  const runningInference = useMemo(() => {
-    return (jobsQ.data ?? []).filter(
-      (j) => j.job_type === "inference" && j.alive,
-    );
-  }, [jobsQ.data]);
+  // Cluster-aggregated picker contents. Includes servers running on
+  // every reachable peer plus this one's own. On non-master nodes the
+  // endpoint proxies to the master so every webui sees the same list.
+  const clusterServersQ = useQuery({
+    queryKey: ["cluster", "inference_servers"],
+    queryFn: api.getClusterInferenceServers,
+    refetchInterval: 5000,
+    enabled: clusterGateResolved && clusterActive,
+  });
+
+  // User-added external servers (vLLM, remote OpenAI-compatible boxes,
+  // etc.) — surfaced beside the live cluster/local list so the operator
+  // doesn't have to retype URL + token every session.
+  const userServersQ = useQuery({
+    queryKey: ["inference-servers-user"],
+    queryFn: api.listUserInferenceServers,
+  });
+
+  const removeUserServer = useMutation({
+    mutationFn: (id: string) => api.deleteUserInferenceServer(id),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["inference-servers-user"] });
+    },
+  });
+
+  // Unified picker rows. Both shapes (local Job and ClusterInferenceServer)
+  // boil down to: a URL to dial, an auth token to attach, a display
+  // label, and an optional health badge. The render path doesn't need
+  // to care which source the row came from. Returns ``null`` while the
+  // cluster gate is still resolving so the caller can render a
+  // placeholder instead of an empty list (which would render as "no
+  // live inference jobs" and is misleading during the gate fetch).
+  const pickerRows = useMemo<PickerRow[] | null>(() => {
+    if (!clusterGateResolved) return null;
+    if (clusterActive) {
+      return (clusterServersQ.data ?? []).map(_clusterEntryToRow);
+    }
+    return (jobsQ.data ?? [])
+      .filter((j) => j.job_type === "inference" && j.alive)
+      .map(_localJobToRow)
+      .filter((r): r is PickerRow => r !== null);
+  }, [clusterGateResolved, clusterActive, clusterServersQ.data, jobsQ.data]);
 
   const modelsQ = useQuery({
     // Token in the key so a paste/clear of the token retriggers the fetch
     // — reflects what the upstream actually sees rather than caching a
-    // pre-token result.
-    queryKey: ["inference-models", state.baseUrl, state.authToken],
-    queryFn: () => listModels(state.baseUrl, state.authToken || undefined),
-    enabled: false, // manual — user hits "Fetch models"
+    // pre-token result. Auto-enables whenever a base URL is set so the
+    // user doesn't have to click "Fetch models" first; that omission
+    // used to leave ``state.model`` empty and some upstreams (vLLM)
+    // reject requests without an explicit ``model`` field.
+    queryKey: ["inference-models", state.baseUrl, state.authToken, state.serverId],
+    queryFn: () =>
+      listModels(state.baseUrl, state.authToken || undefined, state.serverId),
+    enabled: !!state.baseUrl,
   });
+
+  // Auto-pick a default model whenever the fetched list lands and the
+  // current ``state.model`` isn't a valid id on the new server. Keeps
+  // the previously-selected model if it's still in the list (so flipping
+  // between servers that share a model name doesn't re-pick), otherwise
+  // takes the first entry. This is what kept the symptom alive: a fresh
+  // server pick set ``state.model`` to "" (or to a stale id from the
+  // last server) and vLLM 400s on the bare request.
+  useEffect(() => {
+    const models = modelsQ.data;
+    if (!models || models.length === 0) return;
+    const stillValid = !!state.model && models.some((m) => m.id === state.model);
+    if (stillValid) return;
+    setState((prev) => ({ ...prev, model: models[0].id }));
+  }, [modelsQ.data, state.model, setState]);
 
   const healthM = useMutation({
     mutationFn: (): Promise<ServerCheckResult> =>
-      checkServer(state.baseUrl, state.authToken || undefined),
+      checkServer(state.baseUrl, state.authToken || undefined, state.serverId),
     onSuccess: (result) => {
       if (result.kind === "ok") setHealth({ kind: "ok" });
       else if (result.kind === "auth-failed")
@@ -139,116 +266,315 @@ export function InferenceModelPanel({ state, setState }: Props) {
       }),
   });
 
-  const setBaseUrl = (baseUrl: string) => {
-    setState((prev) => ({ ...prev, baseUrl }));
-    setHealth({ kind: "unknown" });
-  };
-  const setAuthToken = (authToken: string) => {
-    setState((prev) => ({ ...prev, authToken }));
-    setHealth({ kind: "unknown" });
-  };
   const setModel = (model: string) =>
     setState((prev) => ({ ...prev, model }));
   const setParams = (patch: Partial<GenerationParams>) =>
     setState((prev) => ({ ...prev, params: { ...prev.params, ...patch } }));
 
-  const pickJob = (job: Job) => {
-    const host =
-      typeof job.job_params?.host === "string"
-        ? (job.job_params.host as string)
-        : "localhost";
-    const port =
-      typeof job.job_params?.port === "number"
-        ? (job.job_params.port as number)
-        : null;
-    if (!port) return;
-    // 0.0.0.0 isn't dialable. Prefer the server-stamped
-    // ``routable_host`` (the inference server's LAN address —
-    // reachable from any peer, the browser, etc.); fall back to
-    // localhost only when the server didn't supply one. For
-    // explicit bind hosts (not 0.0.0.0), trust what the operator typed.
-    const routable =
-      typeof job.job_params?.routable_host === "string"
-        ? (job.job_params.routable_host as string)
-        : null;
-    const browserHost =
-      host === "0.0.0.0" || host === "::" || !host
-        ? routable || "localhost"
-        : host;
-    const scheme =
-      typeof job.job_params?.scheme === "string"
-        ? (job.job_params.scheme as string)
-        : "http";
-    const url = `${scheme}://${browserHost}:${port}/v1`;
-    // Auto-populate auth token from the JobRecord. ``null`` here means
-    // either the spawn ran with --no-auth or it's a non-server job —
-    // either way, blank the field to match the actual upstream policy.
+  const pickRow = (row: PickerRow) => {
     setState((prev) => ({
       ...prev,
-      baseUrl: url,
-      authToken: job.auth_token ?? "",
+      baseUrl: row.url,
+      authToken: row.authToken,
+      // Running/cluster servers carry their token in row.authToken (sent as
+      // X-Inference-Auth-Token); they are not user-registry entries, so
+      // clear any entry-bound id from a previous pick.
+      serverId: undefined,
     }));
     setHealth({ kind: "unknown" });
-    // Re-fetch models against the new URL.
-    setTimeout(() => modelsQ.refetch(), 0);
+    setPickedRow({ kind: "running", id: row.id });
+    // No explicit refetch — the modelsQ key includes baseUrl + token,
+    // so React Query auto-fetches against the new server. The
+    // auto-pick effect below picks a default once the list lands.
   };
+
+  // Cross-section pre-select from the Jobs view. Retries on each
+  // pickerRows update until the matching row is available — the
+  // refetch interval is 5s but the user just clicked "Open in
+  // Inference", so the row should already be in the most recent
+  // poll. Per-key dedup so flipping back into Inference later
+  // doesn't re-fire against a stale request.
+  const lastServerPickKeyRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!pendingServerPick) return;
+    if (pendingServerPick.key === lastServerPickKeyRef.current) return;
+    if (!pickerRows) return;
+    // Try jobId first (single-node fast path), then URL (works in
+    // both modes — single-node picker rows include /v1; cluster
+    // picker rows are built the same way in _clusterEntryToRow).
+    const row =
+      pickerRows.find((r) => r.id === pendingServerPick.jobId) ??
+      pickerRows.find((r) => r.url === pendingServerPick.baseUrl);
+    if (!row) return;
+    lastServerPickKeyRef.current = pendingServerPick.key;
+    pickRow(row);
+    onServerPickConsumed?.();
+    // pickRow / onServerPickConsumed are stable enough for this
+    // effect — pickerRows is the trigger that actually matters.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingServerPick, pickerRows]);
+
+  // User-added entries don't carry the bearer token in the listing
+  // (tokens stay server-side; the listing only exposes ``has_auth_token``).
+  // We send the entry's id (X-Inference-Server-Id) so the proxy attaches
+  // exactly THAT entry's token — see ``_auth_headers_for`` in
+  // routes/inference_proxy.py. authToken stays "" so the browser never
+  // holds the registry token and two same-URL entries stay independent.
+  const pickUserServer = (s: InferenceServerUser) => {
+    setState((prev) => ({
+      ...prev,
+      baseUrl: s.base_url,
+      authToken: "",
+      serverId: s.id,
+    }));
+    setHealth({ kind: "unknown" });
+    setPickedRow({ kind: "user", id: s.id });
+    // Reset the Show toggle so a new pick doesn't inherit the
+    // previous row's unmasked state — important for the user-added
+    // case where the token is only present in browser memory while
+    // the operator explicitly asked for it.
+    setShowAuthToken(false);
+    // Same auto-fetch + auto-pick as pickRow — query key picks up the
+    // URL change, the effect picks a default model from the result.
+  };
+
+  // Ref that always points at the latest pickedRow so the
+  // post-await race guard in revealUserToken can compare against
+  // the *current* selection rather than the value captured in its
+  // closure at invocation time.
+  const pickedRowRef = useRef(pickedRow);
+  useEffect(() => {
+    pickedRowRef.current = pickedRow;
+  }, [pickedRow]);
+
+  // Fetch the bearer token for the currently-picked user-server
+  // entry. Only invoked from the Show / Copy click handlers so the
+  // secret crosses the wire only when the operator explicitly asks
+  // (lets them export it to curl / opencode / SDKs, and lets them
+  // diagnose "this server is rejecting auth, did I paste the wrong
+  // token?" against the stored value). Returns the token string on
+  // success, "" on failure or no-op. Populates state.authToken so
+  // subsequent toggles + outgoing requests can use it directly.
+  const revealUserToken = async (): Promise<string> => {
+    if (pickedRow?.kind !== "user") return "";
+    // Capture the target id at invocation; compare against the
+    // ref (not the closure-captured pickedRow) after the await so
+    // a row-switch mid-fetch correctly drops the fetched token
+    // instead of associating it with the new selection.
+    const targetId = pickedRow.id;
+    setRevealingToken(true);
+    try {
+      const token = await api.getUserInferenceServerToken(targetId);
+      const cur = pickedRowRef.current;
+      if (cur?.kind !== "user" || cur.id !== targetId) return "";
+      if (!token) return "";
+      setState((prev) => ({ ...prev, authToken: token }));
+      return token;
+    } catch (e) {
+      window.alert(
+        `Could not reveal token: ${e instanceof Error ? e.message : String(e)}`,
+      );
+      return "";
+    } finally {
+      setRevealingToken(false);
+    }
+  };
+
+  const userServers = userServersQ.data ?? [];
+
+  // Where does the currently-picked server's token actually live?
+  //   - "client": in state.authToken (local spawned servers; their
+  //     bearer token comes from JobRecord.auth_token and the client
+  //     attaches it on every upstream call).
+  //   - "server": in the user-server registry on disk; the proxy
+  //     looks it up by base_url and attaches it on the way out
+  //     (see _auth_headers_for in routes/inference_proxy.py). The
+  //     client side intentionally never holds the token text.
+  //   - "none": no auth — the server doesn't require a bearer.
+  //   - "unknown": no row picked yet, or a stale picked-row.
+  const pickedUserServer =
+    pickedRow?.kind === "user"
+      ? userServers.find((s) => s.id === pickedRow.id) ?? null
+      : null;
+  const tokenLocation: "client" | "server" | "none" | "unknown" =
+    state.authToken
+      ? "client"
+      : pickedUserServer
+        ? pickedUserServer.has_auth_token
+          ? "server"
+          : "none"
+        : "unknown";
+
+  // When the selected user-server is removed (via "×" or out-of-band),
+  // clear baseUrl + the picked-row pin so action buttons stop firing
+  // against an orphaned URL. Mirrors the parallel effect in
+  // DatasetsPanel's DatasetServersTab.
+  useEffect(() => {
+    if (pickedRow?.kind !== "user") return;
+    if (userServers.some((s) => s.id === pickedRow.id)) return;
+    setPickedRow(null);
+    setState((prev) => ({ ...prev, baseUrl: "", authToken: "", serverId: undefined }));
+    setHealth({ kind: "unknown" });
+  }, [pickedRow, userServers, setState]);
+
+  // Reconcile a serverId restored from localStorage with pickedRow (which
+  // isn't persisted). Without this, after a reload the entry token is still
+  // sent (serverId is restored + threaded) but tokenLocation reads
+  // "unknown" because pickedRow is null — the auth indicator would lie. If
+  // the entry was removed between sessions, clear the stale binding.
+  useEffect(() => {
+    if (!state.serverId) return;
+    if (pickedRow?.kind === "user" && pickedRow.id === state.serverId) return;
+    if (!userServersQ.data) return; // wait until the registry list has loaded
+    const entry = userServers.find((s) => s.id === state.serverId);
+    if (entry) {
+      setPickedRow({ kind: "user", id: entry.id });
+      setState((prev) => ({ ...prev, baseUrl: entry.base_url }));
+    } else {
+      setPickedRow(null);
+      setState((prev) => ({ ...prev, baseUrl: "", authToken: "", serverId: undefined }));
+    }
+  }, [state.serverId, userServersQ.data, userServers, pickedRow, setState]);
 
   return (
     <div className="inference-model-panel">
       {/* Running inference servers — top of the list because the typical
           flow is: pick the server you just started, then pick a model on
-          it, then tweak the URL only if you need a non-discovered host. */}
+          it, then tweak the URL only if you need a non-discovered host.
+          In cluster mode this list also includes servers running on
+          other peers; the master polls every member every ~10s. */}
       <section>
         <h4 className="dyn-heading">
           Running inference servers
-          <span className="muted"> ({runningInference.length})</span>
+          <span className="muted"> ({pickerRows?.length ?? 0})</span>
+          {clusterActive && (
+            <span className="muted" title="Aggregated across all cluster peers">
+              {" "}
+              · cluster
+            </span>
+          )}
         </h4>
-        {runningInference.length === 0 && (
+        {pickerRows === null && (
+          <div className="muted pane-state-small">Loading…</div>
+        )}
+        {pickerRows !== null && pickerRows.length === 0 && (
           <div className="muted pane-state-small">
-            No live inference jobs — start one from the Models panel.
+            {clusterActive
+              ? "No live inference jobs anywhere in the cluster — start one from the Models panel."
+              : "No live inference jobs — start one from the Models panel."}
           </div>
         )}
         <ul className="inference-server-list">
-          {runningInference.map((j) => {
-            const host =
-              typeof j.job_params?.host === "string"
-                ? (j.job_params.host as string)
-                : "localhost";
-            const port =
-              typeof j.job_params?.port === "number"
-                ? (j.job_params.port as number)
-                : null;
-            const model =
-              typeof j.job_params?.model_path === "string"
-                ? basename(j.job_params.model_path as string)
-                : "?";
-            const routable =
-              typeof j.job_params?.routable_host === "string"
-                ? (j.job_params.routable_host as string)
-                : null;
-            const browserHost =
-              host === "0.0.0.0" || host === "::" || !host
-                ? routable || "localhost"
-                : host;
-            const scheme =
-              typeof j.job_params?.scheme === "string"
-                ? (j.job_params.scheme as string)
-                : "http";
-            const url = port ? `${scheme}://${browserHost}:${port}/v1` : null;
-            const selected = url === state.baseUrl;
+          {(pickerRows ?? []).map((row) => {
+            // When a row was explicitly picked, use its id to disambiguate
+            // — a user-registered URL that coincides with a spawned/cluster
+            // server's URL would otherwise highlight both rows. Fall back
+            // to URL string match only when nothing has been picked (e.g.
+            // baseUrl was restored from localStorage on page load).
+            const selected =
+              pickedRow !== null
+                ? pickedRow.kind === "running" && pickedRow.id === row.id
+                : row.url === state.baseUrl;
             return (
               <li
-                key={j.id}
+                key={row.id}
                 className={
                   "inference-server-row" + (selected ? " selected" : "")
                 }
-                onClick={() => pickJob(j)}
+                onClick={() => pickRow(row)}
+                title={row.titleHint}
               >
-                <span className="inf-server-model">{model}</span>
-                <span className="muted">
-                  {host}:{port ?? "?"}
-                </span>
-                <span className="muted inf-server-id">{j.id}</span>
+                <span className="inf-server-model">{row.label}</span>
+                <span className="muted">{row.hostPortLabel}</span>
+                <span className="muted inf-server-id">{row.id}</span>
+                {row.healthy === false && (
+                  <span
+                    className="muted"
+                    title={row.healthError || "unhealthy"}
+                  >
+                    ⚠
+                  </span>
+                )}
+                {row.peerHint && (
+                  <span className="muted" title={`Peer node ${row.peerHint}`}>
+                    {row.peerHint.slice(0, 8)}
+                  </span>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      </section>
+
+      {/* User-added servers — persistent across restarts. Lets the
+          operator one-click-pick external OpenAI-compatible servers
+          (vLLM, remote inference, a teammate's box) without
+          retyping URL + token every session. The proxy resolves
+          the token from the registry by URL match, so the browser
+          never holds tokens for user-added entries. */}
+      <section>
+        <h4 className="dyn-heading">
+          User-added servers
+          <span className="muted"> ({userServers.length})</span>
+          <button
+            style={{ marginLeft: 12 }}
+            onClick={() => setAddServerOpen(true)}
+            disabled={demoMode}
+            title={
+              demoMode
+                ? "Read-only demo mode — server registry is locked"
+                : "Register an external inference-server URL + token"
+            }
+          >
+            + Add server
+          </button>
+        </h4>
+        {userServers.length === 0 && (
+          <div className="muted pane-state-small">
+            No user-added servers. Use “+ Add server” to register a remote URL.
+          </div>
+        )}
+        <ul className="inference-server-list">
+          {userServers.map((s) => {
+            // Same disambiguation as the running-servers list above.
+            const selected =
+              pickedRow !== null
+                ? pickedRow.kind === "user" && pickedRow.id === s.id
+                : s.base_url === state.baseUrl;
+            return (
+              <li
+                key={s.id}
+                className={
+                  "inference-server-row" + (selected ? " selected" : "")
+                }
+                onClick={() => pickUserServer(s)}
+                title={s.base_url}
+              >
+                <span className="inf-server-model">{s.label}</span>
+                <span className="muted">{s.base_url}</span>
+                {s.has_auth_token && (
+                  <span className="muted">auth ✓</span>
+                )}
+                <button
+                  // ``destructive`` class so the global demo-mode CSS
+                  // rule disables this row's remove control (same
+                  // treatment as the other DELETE-firing buttons).
+                  className="tiny destructive"
+                  style={{ marginLeft: "auto" }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (
+                      window.confirm(
+                        `Remove ${s.label} from the registry?`,
+                      )
+                    ) {
+                      removeUserServer.mutate(s.id);
+                    }
+                  }}
+                  title="Remove this entry"
+                >
+                  ×
+                </button>
               </li>
             );
           })}
@@ -259,13 +585,17 @@ export function InferenceModelPanel({ state, setState }: Props) {
       <section>
         <h4 className="dyn-heading">
           Models
+          {/* Auto-fetched whenever a server is picked. Manual Refresh
+              stays handy for cases where the upstream's model list
+              changes mid-session (server restart, new model loaded). */}
           <button
             className="secondary"
             style={{ marginLeft: 10, fontSize: 11 }}
             onClick={() => modelsQ.refetch()}
             disabled={modelsQ.isFetching || !state.baseUrl}
+            title="Re-fetch the model list from the selected server"
           >
-            {modelsQ.isFetching ? "Fetching…" : "Fetch models"}
+            {modelsQ.isFetching ? "Refreshing…" : "Refresh"}
           </button>
         </h4>
         {modelsQ.error && (
@@ -298,10 +628,11 @@ export function InferenceModelPanel({ state, setState }: Props) {
         </ul>
       </section>
 
-      {/* URL — escape hatch for pointing at a server we didn't launch
-          (remote, vLLM, OpenAI, etc.). Picking a server above
-          auto-fills both fields; for an external OpenAI-compatible
-          server, paste the URL and API key here. */}
+      {/* URL — populated by picking a server in the running- or
+          user-registered lists above, or via the Add Server modal.
+          Read-only here so the upstream URL + token are driven by
+          curated selections only; this also keeps demo-mode tokens
+          (which the server redacts) from being typed in by hand. */}
       <section>
         <h4 className="dyn-heading">Server URL</h4>
         <div className="submit-row">
@@ -312,8 +643,9 @@ export function InferenceModelPanel({ state, setState }: Props) {
                 type="text"
                 className="wide"
                 value={state.baseUrl}
-                onChange={(e) => setBaseUrl(e.target.value)}
+                readOnly
                 placeholder="http://localhost:8137/v1"
+                title="Pick a server above or add one to set this URL"
               />
               <button
                 type="button"
@@ -333,39 +665,107 @@ export function InferenceModelPanel({ state, setState }: Props) {
                 input stretches to fit a full bearer token (64 hex
                 chars). Show toggles masking; Copy lifts the token
                 straight to the clipboard for use in an external
-                client (curl / OpenAI SDK / etc.). */}
+                client (curl / opencode / OpenAI SDK / etc.). Both
+                controls are hidden in demo mode so the token can't
+                be revealed or exfiltrated; the field stays in the
+                layout as a placeholder so the panel doesn't reflow.
+
+                User-added entries store the bearer in the on-disk
+                registry so the listing endpoint never carries the
+                secret. The first Show / Copy click for one of these
+                rows triggers a one-shot fetch (revealUserToken)
+                that populates state.authToken; subsequent toggles
+                are cheap. Picking a different row clears the held
+                token. This keeps the token's lifetime in browser
+                memory bounded by explicit operator action. */}
             <div className="path-field">
+              {/* When the picked row is a user-added server with auth
+                  configured (tokenLocation === "server") but the
+                  operator hasn't yet clicked Show / Copy, the real
+                  token isn't in client state. Render a placeholder
+                  string of bullet characters so the field looks
+                  identical to the eventual masked-value state. This
+                  matches the user's mental model of "password field"
+                  — they recognize "click Show to reveal" without
+                  needing a sentence of explanation, and the visual
+                  doesn't change from before-reveal to after-hide.
+                  When ``state.authToken`` is set (after reveal, or
+                  on a local-server pick), it wins. */}
               <input
-                type={showAuthToken ? "text" : "password"}
+                type={tokenMaskedInUi ? "password" : "text"}
                 className="wide"
-                value={state.authToken}
-                onChange={(e) => setAuthToken(e.target.value)}
-                placeholder="Bearer token (auto-filled from local server, or paste API key for external)"
+                value={
+                  state.authToken
+                    ? state.authToken
+                    : tokenLocation === "server"
+                      ? "••••••••••••••••"
+                      : ""
+                }
+                readOnly
+                placeholder={
+                  demoMode
+                    ? "Token hidden in demo mode"
+                    : tokenLocation === "none"
+                      ? "No auth — this server doesn't require a bearer token"
+                      : "Bearer token (auto-filled when you pick a server)"
+                }
                 autoComplete="off"
                 spellCheck={false}
+                title={
+                  demoMode
+                    ? "Token hidden in demo mode"
+                    : tokenLocation === "server"
+                      ? "Stored server-side and forwarded by the proxy automatically. Click Show / Copy to fetch the value for use in an external client (or to verify what's stored when diagnosing an auth failure). The fetched value is cleared when you pick another server."
+                      : tokenLocation === "none"
+                        ? "Picked server has no bearer-token auth configured."
+                        : "Pick a server above to set the token"
+                }
               />
-              <button
-                type="button"
-                className="secondary"
-                onClick={() => setShowAuthToken((v) => !v)}
-                title={showAuthToken ? "Hide token" : "Show token"}
-              >
-                {showAuthToken ? "Hide" : "Show"}
-              </button>
-              <button
-                type="button"
-                className="secondary"
-                onClick={() => {
-                  if (!state.authToken) return;
-                  navigator.clipboard
-                    ?.writeText(state.authToken)
-                    .catch(() => {});
-                }}
-                disabled={!state.authToken}
-                title="Copy token to clipboard"
-              >
-                Copy
-              </button>
+              {!demoMode && (tokenLocation === "client" || tokenLocation === "server") && (
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={async () => {
+                    if (!state.authToken && tokenLocation === "server") {
+                      const ok = await revealUserToken();
+                      if (!ok) return;
+                    }
+                    setShowAuthToken((v) => !v);
+                  }}
+                  disabled={revealingToken}
+                  title={showAuthToken ? "Hide token" : "Show token"}
+                >
+                  {revealingToken
+                    ? "…"
+                    : showAuthToken
+                      ? "Hide"
+                      : "Show"}
+                </button>
+              )}
+              {!demoMode && (tokenLocation === "client" || tokenLocation === "server") && (
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={async () => {
+                    let tok = state.authToken;
+                    if (!tok && tokenLocation === "server") {
+                      const ok = await revealUserToken();
+                      if (!ok) return;
+                      // revealUserToken populated state.authToken via
+                      // setState; React's batching means the local
+                      // ``state.authToken`` we closed over above is
+                      // stale, so re-derive from the return value.
+                      tok = ok;
+                    }
+                    if (!tok) return;
+                    navigator.clipboard?.writeText(tok).catch(() => {});
+                  }}
+                  disabled={revealingToken}
+                  title="Copy token to clipboard"
+                >
+                  {revealingToken ? "…" : "Copy"}
+                </button>
+              )}
             </div>
           </label>
         </div>
@@ -436,7 +836,11 @@ export function InferenceModelPanel({ state, setState }: Props) {
             label="max_tokens"
             value={state.params.max_tokens}
             onChange={(v) => setParams({ max_tokens: v })}
-            placeholder="256"
+            // Empty = send no value; the server picks. Forgather uses
+            // the model's generation_config with a 2048 floor; vLLM
+            // and most OpenAI-spec servers default to "rest of the
+            // context window."
+            placeholder="server default"
           />
           <NumField
             label="temperature"
@@ -651,6 +1055,21 @@ export function InferenceModelPanel({ state, setState }: Props) {
           </>
         )}
       </section>
+
+      {addServerOpen && (
+        <AddInferenceServerModal
+          onClose={() => setAddServerOpen(false)}
+          // Pre-fill from the current Server-URL fields so an operator
+          // who typed a URL into the panel and now wants to persist
+          // it doesn't have to retype both halves.
+          initialBaseUrl={state.baseUrl}
+          initialAuthToken={state.authToken}
+          onAdded={() => {
+            qc.invalidateQueries({ queryKey: ["inference-servers-user"] });
+            setAddServerOpen(false);
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -784,4 +1203,114 @@ function TriBoolField({
 function basename(p: string): string {
   const i = p.replace(/\/+$/, "").lastIndexOf("/");
   return i < 0 ? p : p.slice(i + 1);
+}
+
+/** Unified shape consumed by the picker rendering loop. Both local
+ *  ``Job`` entries and ``ClusterInferenceServer`` entries adapt to
+ *  this, so the JSX doesn't branch on source. */
+interface PickerRow {
+  /** Stable key + display id. Cluster: ``server_id``. Local: job id. */
+  id: string;
+  /** Full v1 base URL ready to set on state.baseUrl. */
+  url: string;
+  /** Upstream bearer token, or empty string for ``--no-auth`` upstreams. */
+  authToken: string;
+  /** Primary label shown in the row — the model name(s) the server
+   *  is configured to host. */
+  label: string;
+  /** Muted secondary label: ``host:port``. */
+  hostPortLabel: string;
+  /** Health flag (cluster only — local jobs are assumed healthy when
+   *  ``alive``). ``undefined`` ⇒ unknown; render nothing. */
+  healthy?: boolean;
+  /** Health-check error text used as the ⚠ icon's tooltip. */
+  healthError?: string;
+  /** Cluster peer that owns this server, when known. Renders as a
+   *  short prefix badge so the operator can tell remote-peer servers
+   *  apart from local ones at a glance. */
+  peerHint?: string | null;
+  /** Tooltip on the row itself — fuller URL / peer info when the
+   *  short badges aren't enough. */
+  titleHint?: string;
+}
+
+function _clusterEntryToRow(s: ClusterInferenceServer): PickerRow {
+  // The cluster base_url already carries scheme://host:port — append
+  // /v1 so it matches the picker's expected baseUrl shape.
+  const url = `${s.base_url.replace(/\/+$/, "")}/v1`;
+  // Label: prefer the configured model routing names (one entry per
+  // ``-m`` flag at spawn), fall back to the human label, then the URL.
+  const label =
+    s.models && s.models.length > 0
+      ? s.models.join(", ")
+      : s.label || s.base_url;
+  // host:port from the base URL. URL() handles bracketed IPv6.
+  let hostPort = "";
+  try {
+    const parsed = new URL(s.base_url);
+    hostPort = parsed.host;
+  } catch {
+    hostPort = s.base_url;
+  }
+  return {
+    id: s.server_id,
+    url,
+    authToken: s.auth_token,
+    label,
+    hostPortLabel: hostPort,
+    healthy: s.healthy,
+    healthError: s.last_health_error,
+    peerHint: s.peer_node_id,
+    titleHint: s.peer_node_id ? `${s.base_url} — peer ${s.peer_node_id}` : s.base_url,
+  };
+}
+
+function _localJobToRow(j: Job): PickerRow | null {
+  const host =
+    typeof j.job_params?.host === "string"
+      ? (j.job_params.host as string)
+      : "localhost";
+  const port =
+    typeof j.job_params?.port === "number"
+      ? (j.job_params.port as number)
+      : null;
+  if (!port) return null;
+  // 0.0.0.0 isn't dialable. Prefer the server-stamped ``routable_host``
+  // (the inference server's LAN address); fall back to localhost only
+  // when the server didn't supply one. For explicit binds (not
+  // 0.0.0.0), trust what the operator typed.
+  const routable =
+    typeof j.job_params?.routable_host === "string"
+      ? (j.job_params.routable_host as string)
+      : null;
+  const browserHost =
+    host === "0.0.0.0" || host === "::" || !host
+      ? routable || "localhost"
+      : host;
+  const scheme =
+    typeof j.job_params?.scheme === "string"
+      ? (j.job_params.scheme as string)
+      : "http";
+  const url = `${scheme}://${browserHost}:${port}/v1`;
+  // Label: multi-model job_params carry ``models: [{name,...}]``;
+  // single-model carry ``model_path``. Read either shape.
+  let label = "?";
+  const modelsField = j.job_params?.models;
+  if (Array.isArray(modelsField) && modelsField.length > 0) {
+    const names = modelsField
+      .map((e) => (e && typeof (e as { name?: unknown }).name === "string"
+        ? ((e as { name: string }).name)
+        : ""))
+      .filter(Boolean);
+    if (names.length > 0) label = names.join(", ");
+  } else if (typeof j.job_params?.model_path === "string") {
+    label = basename(j.job_params.model_path as string);
+  }
+  return {
+    id: j.id,
+    url,
+    authToken: j.auth_token ?? "",
+    label,
+    hostPortLabel: `${host}:${port}`,
+  };
 }

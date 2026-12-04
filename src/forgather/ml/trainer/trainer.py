@@ -14,6 +14,7 @@ from typing import (
     Dict,
     Generic,
     Iterator,
+    List,
     Optional,
     Protocol,
     Tuple,
@@ -44,6 +45,7 @@ from ..optim.opt_utils import OptimGroupMap, build_optimizer_buckets
 from ..sharded_checkpoint import (
     create_sharing_metadata,
     find_latest_checkpoint,
+    initialize_missing_weights,
     next_checkpoint_path,
     retie_parameters,
     save_checkpoint_metrics,
@@ -144,16 +146,38 @@ class TrainingArguments(BaseTrainingArguments):
     # If OOM from fragmentation, lower ratio
     gc_threshold: float = 0.5
 
-    # Construct model on meta-device and materialize directly on device
-    # default: Construct model on CPU and move to device. Safest option, works in all cases.
-    #          Uses no_init_weights() context when loading checkpoint to skip initialization.
-    # device:  Construct model directly on device with initialization. Faster than default
-    #          but may fail when model needs sharding across devices. Use when checkpoint
-    #          doesn't save all buffers (e.g., RoPE).
-    # meta:    Construct on meta device (no memory backing) and materialize as empty tensors
-    #          on target device. Fastest option but requires loading checkpoint since model
-    #          is uninitialized. May have issues with buffers not saved in checkpoint.
+    # Where to construct the model. Note: checkpoint loading is standardized
+    # on the meta path regardless of this setting (HF v5 contract — construct
+    # on meta, materialize, load, initialize only the missing tensors), so
+    # this primarily selects the FROM-SCRATCH construction strategy.
+    # default: From scratch, construct on the target device (the model's own
+    #          init runs in __init__). When resuming from a checkpoint with a
+    #          model_init available, transparently uses the meta path.
+    # device:  Force on-device construction even when resuming (wraps the
+    #          load in no_init_weights()). Fallback for models that can't be
+    #          built on the meta device. NOTE: this path does NOT run the
+    #          post-load initialize-missing pass, so it suits models whose
+    #          non-persistent buffers (e.g. RoPE) are either in the
+    #          checkpoint or computed in __init__ — otherwise prefer meta.
+    # meta:    Force the meta path (construct on meta, materialize empty,
+    #          then load + initialize-missing). Requires a checkpoint (or an
+    #          external loader such as DiLoCo) to fill the weights.
     construct_model_on: str = "default"  # "default" | "meta" | "device"
+
+    # Which checkpoint state components to save AND load. ``None`` (default)
+    # means every component the trainer produces (today's behavior). A list
+    # restricts checkpoints to those keys — a subset of "model", "optimizer",
+    # "scheduler", "trainer", "dataset", "rng". Filtered at a single chokepoint
+    # (``get_active_state_components``) so each trainer's full
+    # ``get_state_components()`` declaration is untouched.
+    #
+    # Excluding "model" means model weights are NOT persisted: the
+    # CheckpointManager skips model save/load, and _prepare_model treats the
+    # weights as externally supplied (build empty on meta, initialize the
+    # skeleton in place). This is the DiLoCo case — the parameter server owns
+    # the weights, so a worker checkpoints only training progress / optimizer /
+    # RNG and pulls weights from the sync at register.
+    checkpoint_components: Optional[List[str]] = None
 
     # https://pytorch.org/blog/activation-checkpointing-techniques/
     # Requires "torch_compile = True" option
@@ -317,6 +341,13 @@ class Trainer(BaseTrainer[TTrainingArguments], Generic[TTrainingArguments]):
     do_eval: bool
     use_fused_loss: bool
     gradient_accumulation_step: int
+
+    # Set True in _prepare_model when the model was built on the meta device,
+    # so the post-load step runs the initialize-missing pass. Class-level
+    # default keeps it defined for subclasses that override _prepare_model
+    # (e.g. PipelineTrainer, which does its own materialize/init) but inherit
+    # the base _prepare post-load block.
+    _constructed_on_meta: bool = False
 
     @classmethod
     def default_callbacks(cls):
@@ -627,14 +658,12 @@ class Trainer(BaseTrainer[TTrainingArguments], Generic[TTrainingArguments]):
         self.state = self._init_state()
         self.checkpoint_manager = self._init_checkpoint_manager()
 
-        # Restore from checkpoint (path already resolved by _resolve_checkpoint)
-        if self.args.resume_from_checkpoint:
-            self.load_checkpoint(self.args.resume_from_checkpoint)
-            # Non-persistent buffers (e.g., RotaryEmbedding's inv_freq) are not
-            # saved in checkpoints. When the model was constructed on meta device,
-            # these buffers were never initialized. Compute them now.
-            if self.args.construct_model_on == "meta" and self.model is not None:
-                self._initialize_non_persistent_buffers(self.model)
+        # Restore weights/state, then initialize what wasn't filled. Runs when
+        # there's a resume checkpoint OR when weights are supplied externally
+        # (checkpoint_components excludes "model" — e.g. DiLoCo, where the
+        # on_load_model_weights hook pulls them from the server).
+        if self.args.resume_from_checkpoint or self._model_weights_external():
+            self._restore_from_checkpoint()
 
         self._dispatch_event("on_init_end")
 
@@ -724,6 +753,7 @@ class Trainer(BaseTrainer[TTrainingArguments], Generic[TTrainingArguments]):
             model=self.unwrapped_model(),
             model_preprocessor=self.processing_class,
             stateful_provider=self,
+            model_weights_external=self._model_weights_external(),
         )
         # Set trainer reference for callback state save/load
         checkpoint_manager.trainer = self
@@ -778,32 +808,76 @@ class Trainer(BaseTrainer[TTrainingArguments], Generic[TTrainingArguments]):
         """
         Construct/initialize model and move to device (_prepare() sub-step 2).
 
-        Handles three model construction strategies based on construct_model_on:
-        - default: Safe, works everywhere. Constructs on CPU (with no_init_weights if loading
-                  checkpoint), then moves to device.
-        - meta: Fastest. Constructs on meta device (no memory), materializes empty on device.
-                Requires loading checkpoint. May have issues with non-persistent buffers.
-        - device: Middle ground. Constructs directly on device with initialization. Faster
-                 than default but may fail with model sharding. Good for models with buffers
-                 not saved in checkpoint (e.g., RoPE).
+        Checkpoint loading follows the HF v5 contract: construct on meta,
+        materialize empty on the device, load the checkpoint (flagging the
+        tensors it fills), then ``initialize_missing_weights`` to fill only
+        the rest (e.g. non-persistent RoPE buffers). So when resuming with a
+        ``model_init``, the ``default`` strategy routes to ``meta``.
+
+        Strategies (``construct_model_on``):
+        - default: From-scratch on the target device (model's own init runs
+                  in __init__). Resume → meta (above).
+        - meta:   Force the meta path. Needs a checkpoint / external loader.
+        - device: Force on-device, wrapping a resume load in no_init_weights()
+                 — the fallback for models that can't build on meta.
 
         Also sets up gradient checkpointing if enabled and initializes fused loss if available.
         """
         # _prepare() sub-step 2
-        # Meta device construction requires a checkpoint. If none is available,
-        # fall back to the default strategy.
+        #
+        # Checkpoint loading is standardized on the HF v5 meta contract:
+        # construct on meta, materialize empty on the target device, load
+        # the checkpoint (which flags loaded tensors via
+        # ``flag_loaded_tensors``), then run ``initialize_missing_weights``
+        # to fill only what the checkpoint didn't (non-persistent buffers
+        # like RoPE, plus any missing params). So when resuming, the
+        # ``default`` strategy routes to ``meta`` — replacing the older
+        # construct-on-device + ``no_init_weights`` approach. The explicit
+        # ``device`` strategy stays as a fallback for models that can't be
+        # built on meta.
+        effective_strategy = self.args.construct_model_on
+        model_external = self._model_weights_external()
+        if model_external:
+            # Model weights are supplied by an external authority (e.g. a
+            # DiLoCo parameter server), not a checkpoint: build the model
+            # empty on meta and initialize the skeleton in place; the sync
+            # overwrites the persistent weights before the first forward.
+            # Requires model_init to (re)build the skeleton.
+            assert self.model_init, (
+                "checkpoint_components excludes 'model' (weights supplied "
+                "externally), which requires model_init to build the empty "
+                "model on the meta device."
+            )
+            effective_strategy = "meta"
+        elif (
+            effective_strategy == "default"
+            and self.args.resume_from_checkpoint
+            and self.model_init
+        ):
+            # Meta construction needs a model_init to (re)build the skeleton.
+            # A pre-built model passed without model_init stays on the
+            # default (move-and-load) path.
+            effective_strategy = "meta"
+        # Meta needs weights to come from somewhere (a checkpoint OR an
+        # external source). With neither, from-scratch construction stays
+        # on-device (its init path runs in the model's __init__).
         if (
-            self.args.construct_model_on == "meta"
+            effective_strategy == "meta"
             and not self.args.resume_from_checkpoint
+            and not model_external
         ):
             logger.warning(
                 "No checkpoint available for meta device construction. "
-                "Falling back to 'default' strategy (construct on CPU, "
-                "initialize, move to device)."
+                "Falling back to 'default' strategy (construct on device, "
+                "initialize in-place)."
             )
-            self.args.construct_model_on = "default"
+            effective_strategy = "default"
+        # Recorded so the post-load step (_prepare) runs the standard
+        # initialize-missing pass whenever we actually built on meta, even
+        # when the operator left construct_model_on at its "default".
+        self._constructed_on_meta = effective_strategy == "meta"
 
-        match self.args.construct_model_on:
+        match effective_strategy:
             case "default":
                 if self.model_init:
                     logger.info(
@@ -859,6 +933,10 @@ class Trainer(BaseTrainer[TTrainingArguments], Generic[TTrainingArguments]):
             case _:
                 raise ValueError("Requires one of: default|meta|device")
         assert self.model is not None
+        # External-weights (e.g. DiLoCo): the model is built empty on meta
+        # here; the weights are loaded later in _restore_from_checkpoint (via
+        # the on_load_model_weights hook) followed by initialize-missing, so
+        # there is nothing to initialize at construction time.
         # Linear-swap recipes (fp8 / qat) are mutually exclusive — see the
         # _LINEAR_SWAP_RECIPES check in BaseTrainingArguments.__post_init__.
         # The if-chain is sequential rather than elif so a future relaxed
@@ -886,26 +964,105 @@ class Trainer(BaseTrainer[TTrainingArguments], Generic[TTrainingArguments]):
         if self.dist.rank == 0:
             logger.info(f"Estimated FLOPs per token: {self._flops_per_token:.2e}")
 
-    @staticmethod
-    def _initialize_non_persistent_buffers(model: torch.nn.Module) -> None:
-        """Initialize non-persistent buffers that were not loaded from checkpoint.
+    def _restore_from_checkpoint(self) -> None:
+        """Load model/training state, THEN initialize what wasn't filled.
 
-        Non-persistent buffers (registered with ``persistent=False``) are excluded
-        from ``state_dict()`` and therefore not saved in or loaded from checkpoints.
-        When the model is constructed on the meta device and then materialized via
-        ``to_empty()``, these buffers contain uninitialized data.
+        Uniform "load → init-missing" path with two possible weight sources:
 
-        This method finds modules with non-persistent buffers and calls their
-        ``reset_parameters()`` method to compute the correct values. For example,
-        ``RotaryEmbedding.reset_parameters()`` computes ``inv_freq`` from the
-        configured ``rope_theta`` and ``d_head``.
+        * **Checkpoint** — ``load_checkpoint`` loads the active components and
+          flags the tensors it fills (``flag_loaded_tensors``).
+        * **External** (``checkpoint_components`` excludes ``"model"``, e.g.
+          DiLoCo) — the ``on_load_model_weights`` callback loads the weights
+          from the external authority (the parameter server) and flags them.
+          The two compose: with a resume checkpoint present, it restores the
+          non-model components (optimizer / scheduler / trainer / RNG) and the
+          hook supplies the weights.
 
-        Should be called after checkpoint load when using ``construct_model_on="meta"``.
+        Order is load-then-init and must stay that way: the load flags the
+        tensors it fills, so the subsequent ``_initialize_missing_after_load``
+        only touches the rest (non-persistent buffers like RoPE ``inv_freq``,
+        plus any params neither source provided). Running the init first would
+        leave everything unflagged and re-initialize the whole model — the
+        slow full-init the meta route exists to avoid — only to overwrite it.
         """
-        for module in model.modules():
-            if getattr(module, "_non_persistent_buffers_set", None):
-                if hasattr(module, "reset_parameters"):
-                    module.reset_parameters()
+        if self.args.resume_from_checkpoint:
+            self.load_checkpoint(self.args.resume_from_checkpoint)
+        if self._model_weights_external():
+            # Hand off to whatever provides the weights externally (DiLoCo's
+            # worker registers and applies the server's global params, flagging
+            # them so the init pass below skips them). Fail loud if nothing
+            # implements the event — otherwise the model is silently left for
+            # initialize-missing to random-fill (training would ignore the
+            # server's weights entirely).
+            if not self._has_event_handler("on_load_model_weights"):
+                raise RuntimeError(
+                    "checkpoint_components excludes 'model' (weights are "
+                    "supplied externally), but no callback implements "
+                    "on_load_model_weights to load them. Add the loader "
+                    "(e.g. DiLoCoCallback) or include 'model' in "
+                    "checkpoint_components."
+                )
+            self._dispatch_event("on_load_model_weights")
+            # Verify the external source actually loaded the persistent
+            # weights BEFORE initialize-missing fills the gaps — otherwise it
+            # would silently random-initialize them and training would proceed
+            # against garbage instead of the server's params. (Non-persistent
+            # buffers are intentionally absent here; init recomputes those.)
+            self._verify_external_weights_loaded()
+        if self._constructed_on_meta:
+            self._initialize_missing_after_load()
+
+    def _materialized_modules(self) -> List[torch.nn.Module]:
+        """The on-device module(s) holding the run's real parameters.
+
+        For most trainers that's ``self.model``. Overridden by trainers whose
+        materialized model isn't ``self.model`` — e.g. PipelineTrainer, where
+        ``self.model`` is the meta skeleton and the real per-rank stages live
+        in ``self.pipeline_modules``. Used by the post-load init and the
+        external-weights verification so both enumerate the same modules.
+        """
+        return [self.model] if self.model is not None else []
+
+    def _initialize_missing_after_load(self) -> None:
+        """Initialize the tensors a load did NOT fill.
+
+        Called from ``_restore_from_checkpoint`` AFTER the checkpoint and/or
+        external load (so loaded tensors are already flagged
+        ``_is_hf_initialized`` and get skipped) when the model was constructed
+        on meta — it recomputes the rest (non-persistent buffers like RoPE
+        ``inv_freq``, plus any params neither source provided).
+        """
+        for module in self._materialized_modules():
+            initialize_missing_weights(module)
+
+    def _verify_external_weights_loaded(self) -> None:
+        """Assert the external source filled every persistent tensor.
+
+        Runs after ``on_load_model_weights`` and BEFORE initialize-missing:
+        every persistent param/buffer (``state_dict`` entry) must be flagged
+        ``_is_hf_initialized``, i.e. actually loaded. Anything unflagged here
+        would be silently random-initialized by the following init pass, so
+        training would proceed against garbage instead of the external
+        weights. Non-persistent buffers (RoPE ``inv_freq``) are excluded from
+        ``state_dict`` and are the init pass's job, so they're not checked.
+        """
+        missing: List[str] = []
+        for module in self._materialized_modules():
+            # keep_vars=True returns the live param/buffer objects (persistent
+            # only) so we can read the flag without cloning.
+            for name, tensor in module.state_dict(keep_vars=True).items():
+                if not getattr(tensor, "_is_hf_initialized", False):
+                    missing.append(name)
+        if missing:
+            shown = ", ".join(missing[:10]) + (" …" if len(missing) > 10 else "")
+            raise RuntimeError(
+                f"on_load_model_weights left {len(missing)} model tensor(s) "
+                f"unloaded ({shown}). checkpoint_components excludes 'model', "
+                f"so the external source (e.g. the DiLoCo server) must supply "
+                f"every persistent weight; the init pass would otherwise "
+                f"random-initialize these and training would ignore the "
+                f"external weights."
+            )
 
     def _apply_fp8_training(self, model: torch.nn.Module) -> torch.nn.Module:
         """Convert nn.Linear layers to Float8Linear for FP8 training via torchao."""
@@ -970,11 +1127,15 @@ class Trainer(BaseTrainer[TTrainingArguments], Generic[TTrainingArguments]):
         from torchao.quantization import quantize_
         from torchao.quantization.qat import FakeQuantizedLinear, QATConfig
 
-        from forgather.ml.qat_recipes import recipe_to_base_config
+        from forgather.ml.qat_recipes import (
+            qat_prepare_config,
+            recipe_to_base_config,
+        )
 
         assert self.args.qat_recipe is not None
         base_config = recipe_to_base_config(self.args.qat_recipe)
-        quantize_(model, QATConfig(base_config, step="prepare"))
+        prepare_config = qat_prepare_config(base_config)
+        quantize_(model, QATConfig(prepare_config, step="prepare"))
 
         converted = sum(
             1 for m in model.modules() if isinstance(m, FakeQuantizedLinear)

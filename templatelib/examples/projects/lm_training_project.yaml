@@ -1,4 +1,8 @@
 -- extends "training_script/causal_lm/causal_lm.yaml"
+{% from "mixins/diloco.yaml" import
+    callback_entry as dl_callback_entry
+    with context
+%}
 ## ---------------------------------------------------------------------------
 ## LM Training Project
 ##
@@ -258,6 +262,7 @@
     -- set ns.total_tokens = total_tokens | default(560)
     -- set ns.warmup_tokens = warmup_tokens | default(56)
     -- set ns.min_cooldown_tokens = min_cooldown_tokens | default(300)
+    -- set ns.annealing_tokens = annealing_tokens | default(0)
 
     ## Batching
     -- set ns.seq_len = seq_len | default(512)
@@ -285,6 +290,7 @@
 
     ## Trainer selection
     -- set ns.trainer_type = trainer_type | default("basic")
+    -- set ns.enable_diloco = enable_diloco | default(False)
 
     ## Pipeline Parallel inputs (only used when trainer_type == "pipeline")
     -- set ns.pipe_schedule_factory = pipeline_schedule | default("ScheduleInterleaved1F1B")
@@ -311,10 +317,85 @@
         -- set ns.nproc_per_node = 1
     -- endif
 
+    ## Eval dataset project default to train project
+    -- if ns.eval_dataset_proj is undefined
+        -- set ns.eval_dataset_proj = ns.dataset_proj
+        -- set ns.eval_dataset_config = ns.dataset_config
+    -- endif
+
+    ## DiLoCo enabled? Single source of truth — referenced by the
+    ## conditional model construction below, the per-worker
+    ## output_dir suffix, the train-dataset partition-method gate in
+    ## [dataset_project], the DiLoCo callback gate in
+    ## [trainer_callbacks], and lm_callbacks.yaml's own DiLoCo
+    ## callback gate.
+    ##
+    ## Three signals OR'd:
+    ##   1. ``DILOCO_SERVER`` env var (set by the scheduler at worker
+    ##      spawn). This is the RUNTIME signal — actual DiLoCo runs
+    ##      always have it set.
+    ##   2. ``diloco_server`` Jinja var (from --diloco-server CLI or
+    ##      a leaf -- set). Mostly historical / cli-driven.
+    ##   3. ``ns.enable_diloco`` Jinja var (from --enable-diloco CLI or
+    ##      template default). RENDER-TIME diagnostic override: forces
+    ##      the template to render as DiLoCo-enabled so ``forgather
+    ##      pp/ls`` can show what the rendered config looks like
+    ##      under DiLoCo without spinning up a server. NB: this only
+    ##      affects rendering. Actually RUNNING the rendered config
+    ##      still requires DILOCO_SERVER to be set in the worker's
+    ##      env — preprocess_dataset's validity check rejects
+    ##      ``shard_dataset.method='work_units'`` if
+    ##      ``DILOCO_SERVER`` is unset at runtime.
+    -- set ns.diloco_is_enabled = getenv("DILOCO_SERVER") or (diloco_server is defined and diloco_server) or ns.enable_diloco
+
+    ## DiLoCo server address for the model-definition fetch. The worker
+    ## stages config + custom code + tokenizer from this server (issue
+    ## #53) — there is no model path under DiLoCo. Resolved the same way
+    ## as ``ns.diloco_is_enabled``: the ``--diloco-server`` Jinja var when
+    ## set, else the ``DILOCO_SERVER`` env var the scheduler emits at
+    ## worker spawn. Empty under the render-time ``enable_diloco``
+    ## diagnostic (no live server); harmless because the staging singleton
+    ## is only materialized at train time.
+    -- if diloco_server is defined and diloco_server
+        -- set ns.diloco_server_addr = diloco_server
+    -- else
+        -- set ns.diloco_server_addr = getenv("DILOCO_SERVER") or ""
+    -- endif
+
+    ## DiLoCo worker identity. Resolved with the SAME precedence the
+    ## callback uses at registration (diloco_callback.py: ``worker_id or
+    ## DILOCO_WORKER_ID``): the ``--diloco-worker-id`` Jinja dynamic-arg
+    ## wins, else the ``DILOCO_WORKER_ID`` env var the scheduler emits at
+    ## worker spawn (queue_id fallback). Resolving it here, once, keeps
+    ## the output-dir suffix and the registered worker-id from ever
+    ## disagreeing (issue #103: a dynamic-arg worker-id used to leave the
+    ## dir suffixed with the env value, or unsuffixed, breaking the
+    ## DiLoCo view's job correlation).
+    -- set ns.diloco_worker_id = ""
+    -- if diloco_worker_id is defined and diloco_worker_id
+        -- set ns.diloco_worker_id = diloco_worker_id
+    -- elif getenv("DILOCO_WORKER_ID")
+        -- set ns.diloco_worker_id = getenv("DILOCO_WORKER_ID")
+    -- endif
+
+    ## DiLoCo: per-worker output dir. When a worker-id is resolved,
+    ## append it to ``ns.output_dir`` so each worker gets a distinct
+    ## on-disk directory. No-op for non-DiLoCo runs. The suffix operates
+    ## on ``ns.output_dir`` (not ``ns.model_name``) so any child template
+    ## that overrides ``ns.output_dir`` in its own ``[globals]`` can
+    ## re-apply the same suffix (guarding on ``ns.diloco_worker_id``) at
+    ## the end of its block and get correct per-worker semantics without
+    ## double-suffix bugs.
+    -- if ns.diloco_worker_id
+        -- set ns.output_dir = ns.output_dir + "_" + ns.diloco_worker_id
+        -- set ns.logging_dir = joinpath(ns.output_dir, "runs", ns.log_name + '_' + filetime())
+    -- endif
+
     ## Convert M-token inputs to raw token counts
     -- set ns.total_tokens = ns.total_tokens * 1000 * 1000
     -- set ns.warmup_tokens = ns.warmup_tokens * 1000 * 1000
     -- set ns.min_cooldown_tokens = ns.min_cooldown_tokens * 1000 * 1000
+    -- set ns.annealing_tokens = ns.annealing_tokens * 1000 * 1000
 
     ## Token intervals for logging / eval / save
     -- set ns.logging_tokens = ns.base_logging_tokens * 1000 * 1000 * ns.step_cadence
@@ -329,6 +410,12 @@
     -- set ns.min_cooldown_steps = ns.min_cooldown_tokens // ns.tokens_per_step
     -- set ns.warmup_steps = ns.warmup_tokens // ns.tokens_per_step
     -- set ns.total_steps = ns.total_tokens // ns.tokens_per_step
+    -- set ns.annealing_steps = ns.annealing_tokens // ns.tokens_per_step
+    -- if ns.annealing_steps > 0
+        -- set ns.decay_start_step = (ns.total_steps - ns.annealing_steps) | int
+    -- else
+        -- set ns.decay_start_step = -1
+    -- endif
     -- set ns.total_peak_hardware_flops = ns.world_size * ns.peak_hardware_flops
 
     ## LR Scaling
@@ -377,6 +464,7 @@
 # ns.seq_len: {{ ns.seq_len }} tokens
 # ns.total_steps: {{ ns.total_steps }} steps
 # ns.warmup_steps: {{ ns.warmup_steps }}
+# ns.annealing_steps: {{ ns.annealing_steps }}
 # ns.min_cooldown_steps: {{ ns.min_cooldown_steps }}
 # ns.total_tokens: {{ ns.total_tokens // (1000 * 1000)}}M
 # ns.tokens_per_step: {{ ns.tokens_per_step }} tokens
@@ -388,6 +476,9 @@
 # ns.global_lr: {{ ns.global_lr }}
 # ns.trainer_type: {{ ns.trainer_type }}
 # ns.trainer_class: {{ ns.trainer_class }}
+# ns.enable_diloco: {{ ns.enable_diloco }}
+# ns.diloco_is_enabled: {{ ns.diloco_is_enabled }}
+# ns.diloco_server_addr: {{ ns.diloco_server_addr }}
 -- if ns.trainer_type == "pipeline"
 # Pipeline Parallel:
 # ns.stages_per_rank: {{ ns.stages_per_rank }}
@@ -408,19 +499,54 @@
     [dataset_project_pp_args]
 .define: &dataset_project_pp_args !dict
 
+    [eval_dataset_project_pp_args]
+.define: &eval_dataset_project_pp_args !dict
+
     [dataset_project]
 .define: &dataset_dict !call:forgather:from_project
     project_dir: "{{ ns.dataset_proj }}"
     config_template: "{{ ns.dataset_config }}"
-    targets: [ "train_dataset", "eval_dataset" ]
+    targets: [ "train_dataset" ]
     pp_kwargs: *dataset_project_pp_args
-    preprocess_args: *tokenizer_args
-    tokenizer: *tokenizer
+    <<: &common_dataset_args
+        preprocess_args: *tokenizer_args
+        tokenizer: *tokenizer
+    ## Train partitioning. Under DiLoCo: work-unit dispatch (server
+    ## hands out row ranges; all DDP ranks across all hosts share one
+    ## queue, so asymmetric DDPx4 / DDPx8 hosts compose cleanly).
+    ## Otherwise: conventional DDP shard when not dispatching batches.
+    ## NB: ``shard_dataset`` is intentionally a SIBLING of ``<<:`` (4
+    ## spaces, same as ``<<:`` itself) so it overrides any value the
+    ## merge would otherwise pull in — common_dataset_args no longer
+    ## carries shard_dataset because train and eval pick different
+    ## values under DiLoCo.
+    -- if ns.diloco_is_enabled
+    shard_dataset: { method: "work_units" }
+    -- else
+    shard_dataset: {{ ns.dispatch_batches == False }}
+    -- endif
+
+    [eval_dataset_project]
+.define: &eval_dataset_dict !call:forgather:from_project
+    project_dir: "{{ ns.eval_dataset_proj }}"
+    config_template: "{{ ns.eval_dataset_config }}"
+    targets: [ "eval_dataset" ]
+    pp_kwargs: *eval_dataset_project_pp_args
+    <<: *common_dataset_args
+    ## Eval partitioning is independent of DiLoCo. Eval is replicated
+    ## across DiLoCo workers (every host runs the full eval; metrics
+    ## are averaged across hosts) and we WANT within-host DDP
+    ## sharding to split the eval workload across the DDP ranks of
+    ## each host — without it, every DDP rank runs the full eval
+    ## locally, burning W× compute for an identical result.
+    ## ``partition_purpose: "eval"`` (stamped per-singleton by
+    ## load_dataset.yaml) lets preprocess_dataset's validity check
+    ## allow conventional + DiLoCo here without complaint.
     shard_dataset: {{ ns.dispatch_batches == False }}
 
     [dataset_splits]
 train_dataset: &train_dataset !call:getitem [ *dataset_dict, 'train_dataset' ]
-eval_dataset: &eval_dataset !call:getitem [ *dataset_dict, 'eval_dataset' ]
+eval_dataset: &eval_dataset !call:getitem [ *eval_dataset_dict, 'eval_dataset' ]
 
 ## ===== Model ================================================================
 ##
@@ -429,21 +555,39 @@ eval_dataset: &eval_dataset !call:getitem [ *dataset_dict, 'eval_dataset' ]
     attn_implementation: "{{ ns.attn_implementation }}"
 
 [construct_new_model]
+    ## Under DiLoCo, the include emits ``&tokenizer`` and ``&model`` from
+    ## the server's model-definition bundle (issue #53): it stages config +
+    ## custom code + tokenizer into the worker's output dir and builds the
+    ## model empty on meta. Every worker therefore builds the *same* model
+    ## the server holds (no shared filesystem, no mismatched-architecture
+    ## foot-gun), and the parameter sync supplies the shared weights. The
+    ## sub-blocks below emit nothing under DiLoCo so the non-DiLoCo
+    ## construct-via-model_project path is skipped.
+    -- if ns.diloco_is_enabled
+    -- include 'models/from_diloco_server.yaml'
+    -- endif
+
     [model_project_pp_args]
+    -- if not ns.diloco_is_enabled
 .define: &model_project_pp_args
     output_dir: "{{ ns.output_dir }}"
+    -- endif
 
     [model_project]
+    -- if not ns.diloco_is_enabled
 .define: &model_dict !call:forgather:from_project
     project_dir: "{{ ns.model_project_dir }}"
     config_template: "{{ ns.model_project_config }}"
     targets: [ "pretrained_tokenizer", "model" ]
     pp_kwargs: *model_project_pp_args
     model_constructor_args: *model_constructor_args
+    -- endif
 
     [model_assets]
+    -- if not ns.diloco_is_enabled
 tokenizer: &tokenizer !call:getitem [ *model_dict, 'pretrained_tokenizer' ]
 model: &model !call:getitem [ *model_dict, 'model' ]
+    -- endif
 
 ## ===== Trainer ==============================================================
 ##
@@ -475,7 +619,25 @@ model: &model !call:getitem [ *model_dict, 'model' ]
     fuse_optim_with_backward: {{ fuse_optim_with_backward | default(False) }}
     enable_activation_offloading: {{ activation_offloading | default(False) }}
     dataloader_drop_last: True
+    ## Under DiLoCo the parameter server owns the model weights: the worker
+    ## builds the model empty on meta (allocation-free) and fills it from the
+    ## sync at register, and its checkpoints carry training state but NOT
+    ## model weights. ``checkpoint_components`` excluding "model" drives both
+    ## (the trainer reads it as "weights are external"); it is overridable by
+    ## a child template / leaf that sets ``checkpoint_components``.
+    ##
+    ## "dataset" is also excluded: dataset position is tracked by the DiLoCo
+    ## server via work-units, not the local dataloader, so a local dataset
+    ## checkpoint would be stale/misleading on resume.
+    -- if ns.diloco_is_enabled
+    construct_model_on: meta
+    checkpoint_components: {{ checkpoint_components | toyaml(["optimizer", "scheduler", "trainer", "rng"]) }}
+    -- else
     construct_model_on: {{ construct_model_on | toyaml("default") }}
+    -- if checkpoint_components is defined and checkpoint_components
+    checkpoint_components: {{ checkpoint_components | toyaml }}
+    -- endif
+    -- endif
     activation_memory_budget: {{ activation_memory_budget | toyaml(None) }}
     gc_threshold: {{ gc_threshold | default(0.9) }}
     save_safetensors: {{ save_safetensors | default(False) }}
@@ -528,19 +690,55 @@ optimizer_groups: &optimizer_groups
             weight_decay: 0.0
         factory: *no_decay_optim
 
-## ===== CLI arguments ========================================================
+## ===== Callbacks (DiLoCo-only injection) ====================================
 ##
+## This project does NOT include ``callbacks/lm_callbacks.yaml`` —
+## that's a deliberate design choice so leaves can pick their own
+## callback set without inheriting the full LM suite (text-gen,
+## divergence detector, etc.). The parent (``causal_lm.yaml``)
+## supplies just the base loggers; leaves can override
+## ``[trainer_callbacks]`` to add lm_callbacks or anything else.
+##
+## However, the DiLoCo parameter-sync callback IS pulled in here
+## conditionally — it's the cross-cutting concern that pairs with
+## the work-unit dispatch, the worker-id suffix, and the
+## ``--diloco-*`` CLI args we already provide. Under DiLoCo the
+## callback is required; without it, the workers never sync.
+##
+## Mechanics: Forgather's ``[callback_list]`` block inheritance only
+## flows through ``-- extends`` chains, not across ``-- include``
+## boundaries, so we can't override [callback_list] at this scope.
+## Instead, when DiLoCo is enabled, the [trainer_callbacks] block
+## includes a sub-template (defined at the bottom of this file)
+## that extends loggers.yaml and appends the DiLoCo callback. Leaves
+## that override [trainer_callbacks] with their own callback set
+## (e.g. tinyv2.yaml uses lm_callbacks.yaml) shadow this gate — those
+## callback files have their own DiLoCo gate (lm_callbacks.yaml does)
+## so DiLoCo still flows in through that path.
+[trainer_callbacks]
+    -- if ns.diloco_is_enabled
+    -- include 'lm_training_project_diloco_loggers'
+    -- else
+    -- include 'callbacks/loggers.yaml'
+    -- endif
+
+
 [dynamic_args]
     == super()
+    enable_diloco:
+        names: "--enable-diloco"
+        type: bool
+        group: "DiLoCo"
+        help: "Render-time only: force the template to render as if DiLoCo were active. Useful for `forgather pp`/`ls` diagnostics. Actual runs still require DILOCO_SERVER to be set in the worker env (preprocess_dataset's validity check enforces it)."
     model_project:
         names: "--model-project"
         type: path
         group: "Model"
-        help: "Path to model project for model initialization"
+        help: "Path to model project for model initialization (non-DiLoCo path)."
     model_config:
         names: "--model-config"
         group: "Model"
-        help: "Model project configuration for model init"
+        help: "Model project configuration for model init (non-DiLoCo path)."
     dataset_proj:
         names: "--dataset-project"
         type: path
@@ -603,6 +801,12 @@ optimizer_groups: &optimizer_groups
         group: "Trainer:Schedule"
         min: 0
         help: "Minimum tokens (millions) for LR decay phase"
+    annealing_tokens:
+        names: "--annealing-tokens"
+        type: int
+        group: "Trainer:Schedule"
+        min: 0
+        help: "Number of tokens in annealing phase."
     lr:
         names: "--lr"
         type: float
@@ -781,3 +985,19 @@ optimizer_groups: &optimizer_groups
         action: "store_true"
         group: "Logging"
         help: "Show how parameters are mapped to optimizer param groups"
+
+
+#-------------------- lm_training_project_diloco_loggers --------------------
+## DiLoCo + loggers callback set. Extends the base loggers template
+## and appends the DiLoCo parameter-sync callback. Used by
+## ``[trainer_callbacks]`` above when DiLoCo is enabled. Kept minimal
+## — does NOT pull in lm_callbacks (text-gen, divergence detector,
+## etc.); leaves that want those override [trainer_callbacks] to
+## include lm_callbacks instead, and lm_callbacks itself has its own
+## DiLoCo gate so DiLoCo composes either way.
+-- extends 'callbacks/loggers.yaml'
+{% from "mixins/diloco.yaml" import callback_entry as dl_callback_entry with context %}
+
+[callback_list]
+    => super()
+{{ dl_callback_entry() }}

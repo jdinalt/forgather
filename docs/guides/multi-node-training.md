@@ -34,22 +34,27 @@ Companion references for when you need them:
 
 ## When to use multi-node
 
-Multi-node training across consumer Ethernet (1G or 2.5G) is **only
-viable for pipeline parallel (PP)**. The rule of thumb:
+Across consumer Ethernet (1G or 2.5G), the two strategies that train at
+a useful rate are **pipeline parallel (PP)** and **DiLoCo** — both are
+built for low inter-node bandwidth. The rule of thumb:
 
 | Strategy | Communication pattern | Practical inter-node bandwidth needed |
 |---|---|---|
 | **Pipeline Parallel (PP)** | activations between adjacent stages, once per microbatch | works on 1G+ Ethernet; the trainer Forgather just tested on |
+| **DiLoCo** | pseudo-gradient sync every H steps (default 500), not every step | works on 1G+ Ethernet by design (~500x less traffic); see [DiLoCo](../trainers/diloco.md) |
 | **DDP** | full gradient all-reduce every step | needs ~10G+ for non-trivial models; viable on 1G for ~1B-class |
 | **FSDP** | parameter all-gather on every layer | needs NVLink or fast InfiniBand; near-unusable on Ethernet |
 | **Tensor Parallel** | per-layer all-reduce | needs NVLink |
 
 Forgather's multi-node infra is agnostic to the trainer choice — you
-can submit any DDP/FSDP/PP config across the cluster — but on a
-typical home-lab LAN, only PP will actually train at a useful rate.
-DDP across two boxes on a 1G link will work, but the gradient
-all-reduce will dominate and step time will be much longer than the
-single-host equivalent.
+can submit any DDP/FSDP/PP config across the cluster — but on a typical
+home-lab LAN, PP and DiLoCo are the ones that train at a useful rate.
+PP splits the model across stages and ships only activations; DiLoCo
+keeps each worker training locally and synchronizes infrequently (and,
+at longer budgets, can even match or beat a DDP baseline's final
+quality — see [DiLoCo](../trainers/diloco.md)). DDP across two boxes on
+a 1G link will work, but the gradient all-reduce will dominate and step
+time will be much longer than the single-host equivalent.
 
 The reference end-to-end run (Llama2-7B + Samantha + 1F1B PP across a
 1+2 GPU layout on a 1Gbit link) achieves all-three-GPUs-at-100% util,
@@ -125,8 +130,10 @@ peers — they're identified by a CA-signed TLS client certificate
 token. The threat model still assumes the cluster as a whole is
 trusted (consistent with torch.distributed's own assumption — any
 peer can submit jobs on any other peer, which is arbitrary code
-execution). If you don't trust the operators of every node in your
-cluster, don't enable cluster mode.
+execution). If you don't trust the operators of every node that could
+reach you on the LAN, keep the server bound to loopback (the default
+`-H 127.0.0.1`) or give your cluster a private name so unrelated nodes
+on `default` never peer with you.
 
 ### Container PID 1
 
@@ -136,7 +143,7 @@ Otherwise, when torchrun gets killed, its worker subprocesses
 re-parent to PID 1, never get reaped, and pile up as zombies inside
 the container.
 
-The bundled `docker/run` passes `--init` for exactly this
+The dev container created by `./fgd` runs with `--init` for exactly this
 reason — Docker's `tini` becomes PID 1 and reaps orphans regardless
 of parentage. If you bring your own container, make sure either you
 add `--init` to the `docker run` invocation, or run a tini/dumb-init
@@ -146,8 +153,7 @@ To pick up the `--init` change on an existing forgather-dev
 container:
 
 ```bash
-docker/run --rm
-docker/run
+./fgd recreate
 ```
 
 That recreates the container; existing zombies vanish with the old
@@ -181,29 +187,34 @@ Three reasonable ways to get the server running on every node:
 run `forgather server` from each. Right when you're iterating on
 Forgather itself or already have host venvs everywhere.
 
-**2. Dev image (`docker/run`)** — long-lived dev container with
+**2. Dev image (`./fgd`)** — long-lived dev container with
 the host source bind-mounted. Fine for testing on your own
 machine; awkward to deploy to N nodes because each needs a host
 clone.
 
-**3. Runtime image (`docker/runtime/run.sh`)** — pre-built,
+**3. Runtime image (`./fgd --runtime`)** — pre-built,
 self-contained image baked from one commit. **The supported way
 to deploy a Forgather cluster**: build once, push or
 `docker save`/`load`, run identical copies on N nodes. The
 runtime image's `--cluster` plumbing is first-class — see
-[Docker images](../getting-started/docker.md) for the full env-var
-surface. Quick start:
+[Docker images](../getting-started/docker.md) for all of its
+options. Quick start:
 
 ```bash
-NETWORK=host CLUSTER=lab docker/runtime/run.sh
+./fgd --runtime server --network host --cluster lab --insecure
 # Or for testing on a trusted LAN with no token gate:
-NETWORK=host CLUSTER=lab NO_AUTH=1 docker/runtime/run.sh
+./fgd --runtime server --network host --cluster lab --no-auth --insecure
 ```
 
-`NETWORK=host` is **required** for multi-node — mDNS multicast
-doesn't traverse Docker bridge networks. `NO_AUTH=1` skips the
-bearer-token gate so cluster CLIs across N containers don't have
-to fetch tokens; trusted-LAN only.
+`--network host` is **required** for multi-node — mDNS multicast
+doesn't traverse Docker bridge networks. The server listens on the
+network, which it refuses without TLS: `--insecure` opts into
+plaintext on a protected LAN; for an untrusted network, give every
+node a certificate from one CA instead (see
+[TLS](../operations/tls.md#multi-node-cluster) — the runtime image can
+carry it baked in). `--no-auth` skips the bearer-token gate so cluster
+CLIs across N containers don't have to fetch tokens; trusted-LAN
+only.
 
 For an end-to-end script that builds, deploys, runs, verifies, and
 tears down a multi-node test against the runtime image, see
@@ -250,7 +261,7 @@ forgather server -H 0.0.0.0 --cluster lab \
 addresses you want advertised.
 
 You can also use `--network host` on the docker run command (the
-default in `docker/run`) so the container shares the host's
+default for the dev container `./fgd` creates) so the container shares the host's
 network stack and address advertisement Just Works.
 
 ### Optional: network probe
@@ -409,8 +420,9 @@ in the dialog clears everything we cached for this config.
 
 Everything the webui submit dialog does has a corresponding
 terminal command — useful for shell-driven smoke tests, scripted
-deployments, and CI. The `forgather cluster` subcommand mirrors
-the existing `forgather sched` / `job` / `gpu` shape:
+deployments, and CI. Multi-node runs are submitted with
+`forgather submit --global`; the `forgather cluster` subcommand
+mirrors the `forgather job` / `gpu` shape for inspection and cancel:
 
 ```bash
 forgather cluster nodes                      # member table + GPU summary
@@ -419,12 +431,15 @@ forgather cluster jobs <bundle-id>           # bundle detail (per-rank status)
 forgather cluster cancel <bundle-id>         # fan out cancel to every participant
 
 # Submit (note that -p / -t are GLOBAL forgather flags, like train):
-forgather -p <project-dir> -t <config> cluster submit \
+forgather -p <project-dir> -t <config> submit --global \
     [--member host:gpus[:iface] ...]              # repeatable; default = every reachable peer's idle GPUs
     [--rdzv-host hostname] [--rdzv-port 29400]
     [--priority N] [--dynamic-arg KEY=VAL ...]
     [--allow-version-mismatch] [--wait]
 ```
+
+(`forgather cluster submit ...` is a deprecated alias of
+`forgather submit --global ...`.)
 
 All commands accept `--server URL` or `$FORGATHER_SERVER_URL`
 (default `http://127.0.0.1:8765`).
@@ -435,7 +450,7 @@ Hostnames in `--member` resolve to UUIDs via the cluster's
 membership table — you never type a UUID. So:
 
 ```bash
-forgather cluster submit \
+forgather submit --global \
     --member wopr:2 --member muthur:1 \
     --rdzv-host muthur
 ```
@@ -450,7 +465,7 @@ peer with all of its idle GPUs." That's the right call for a
 smoke test or a "use everything you've got" run:
 
 ```bash
-forgather -p <proj> -t <cfg> cluster submit --allow-version-mismatch
+forgather -p <proj> -t <cfg> submit --global --allow-version-mismatch
 ```
 
 ### `--wait` for shell scripts
@@ -460,7 +475,7 @@ forgather -p <proj> -t <cfg> cluster submit --allow-version-mismatch
 scripting:
 
 ```bash
-forgather -p <proj> -t <cfg> cluster submit --wait \
+forgather -p <proj> -t <cfg> submit --global --wait \
     && echo "training succeeded" \
     || echo "training failed"
 ```
@@ -476,10 +491,10 @@ resolves identically on every peer:
 
 ```bash
 # Wrong if ~/ai_assets/forgather is a symlink not visible inside containers:
-forgather -p ~/ai_assets/forgather/examples/foo cluster submit ...
+forgather -p ~/ai_assets/forgather/examples/foo submit --global ...
 
 # Right — canonical NFS path that every peer mounts at the same location:
-forgather -p /mnt/rust/aiassets/forgather/examples/foo cluster submit ...
+forgather -p /mnt/rust/aiassets/forgather/examples/foo submit --global ...
 ```
 
 `readlink -f <path>` resolves a path to its canonical form if you
@@ -621,11 +636,11 @@ from showing up.
 
 ### Trainer control endpoint is local-only
 
-`forgather control list` and the trainer's `save` / `stop` / `abort`
-HTTP endpoint are bound to `127.0.0.1` on whichever node hosts rank
-0. So:
+The trainer's `save` / `stop` / `abort` HTTP endpoint is bound to
+`127.0.0.1` on whichever node hosts rank 0, so `forgather job` can only
+proxy to it from the rank-0 host. So:
 
-- `forgather control list` shows the run on the rank-0 host only
+- `forgather job list` shows the run on the rank-0 host only
   (e.g. muthur in the reference cluster); empty on other nodes.
 - Save/stop/abort commands targeting rank 0 must be issued from a
   shell or webui on the rank-0 host.
@@ -650,6 +665,77 @@ wrong and the MFU number is meaningless. Workaround: set
 `peak_hardware_flops` explicitly per-config based on the
 slowest-tier device, or stick to homogeneous training clusters
 until probe-driven aggregation lands.
+
+### Cross-node DiLoCo discovery
+
+DiLoCo parameter servers ride the cluster's existing inventory rail:
+when a DiLoCo server spawns on any peer (locally via the webui or
+`forgather diloco server`), the master node propagates it to every
+peer through `/api/cluster/diloco_servers`. From any peer's webui or
+`forgather diloco servers` CLI you'll see the entry as
+`source=cluster` with a health dot, and any `status` / `control`
+action routes through the proxy with the upstream bearer resolved
+server-side — no operator token copying.
+
+The `forgather diloco register <url>` command is the **escape hatch**
+for endpoints the local cluster can't see (a WAN-hosted server, an
+SSH-tunneled remote). Registered entries surface as `source=registered`;
+when the peer that registered the URL is itself a cluster member, the
+entry propagates to the other peers via the same inventory.
+
+The cluster identity for a DiLoCo server is the master-aggregated
+`server_id` (SHA-256 of the normalized base URL, 12 hex chars). The
+unified `forgather diloco servers` output prefixes it as
+`cluster:<server_id>`, suitable for use with
+`forgather diloco status --diloco-server cluster:<server_id>` and
+similar.
+
+See `docs/design/diloco-security.md#cross-node-discovery-cluster-inventory`
+for the design and end-to-end token-transit walkthrough.
+
+### Multi-node PP composed with DiLoCo
+
+A multi-node training bundle can also join a DiLoCo parameter server
+as **one logical worker group** — useful when a model doesn't fit on
+one host (so it has to run multi-node PP) but you still want the
+generalization benefits of DiLoCo averaging across two such bundles.
+
+From the CLI, combine `--global` with `--diloco-server`:
+
+```bash
+# Submit a 2-node PP bundle as one DiLoCo worker:
+forgather -p /abs/path/to/project -t pp_config.yaml \
+    submit --global \
+    --member nodeA:1 --member nodeB:1 \
+    --diloco-server <server_id_or_url> \
+    [--worker-id my_group_a]
+```
+
+From the webui, select two or more nodes in the Multi-Node panel of
+the Submit dialog, then pick a DiLoCo server in the DiLoCo section —
+the picker switches to *compose mode* (no worker pool; just a server
+radio + optional base worker_id). The bundle is submitted as one
+group: every per-rank training job shares the base worker_id, and the
+PP callback appends `_pp<rank>` to register each rank with the
+DiLoCo server. The cluster bundle row in the Cluster Jobs view shows
+the resolved base immediately below the project/config row.
+
+Load-bearing behind the scenes (no operator action required):
+
+- The master resolves the base `worker_id` once and forwards it to
+  every peer (so they share one DiLoCo group, not N solo workers).
+- The DiLoCo bearer token (for a server running on the master) is
+  resolved on the master and shipped to every peer via `extra_env`.
+- A bundle inherits the standard cancel / rollup-status mechanics,
+  so cancelling the bundle stops every rank and the group as a whole.
+
+To compose **K independent multi-node DiLoCo groups** (e.g. two 2-node
+PP bundles averaged together), submit K separate `--global` calls,
+each targeting a non-overlapping `--member` subset and pinning the
+same `--diloco-server` with a distinct `--worker-id`. Non-overlap
+matters: the per-node GPU pool is FIFO, so overlapping groups
+serialize on the same host (no deadlock, but no parallelism either).
+A future `--diloco-count K` flag will automate the partition.
 
 ### Checkpoints on shared FS
 
@@ -700,7 +786,7 @@ What it does:
 4. Waits up to 90 seconds for the cluster to form (both members
    reachable in the membership table).
 5. Submits Tiny Llama v2 across every reachable GPU using
-   `forgather cluster submit` from inside one of the containers.
+   `forgather submit --global` from inside one of the containers.
 6. Polls the bundle until terminal status; asserts `done`.
 7. Verifies a checkpoint landed on the shared FS with at least one
    shard file.
@@ -803,12 +889,12 @@ loop) are independently useful.
   checkpoint behaviour, resume, sharing patterns.
 - **[Training Performance Metrics](../trainers/training-performance-metrics.md)**
   — how MFU, tok/s, and FLOPs are computed.
-- **[Forgather Server CLI](server-cli.md)** — `--enqueue`,
-  `forgather sched`, `forgather job`, `forgather gpu` from the
+- **[Forgather Server CLI](server-cli.md)** — `--schedule` /
+  `forgather submit`, `forgather job`, `forgather gpu` from the
   terminal. The `forgather cluster` subcommand documented in
   [Driving multi-node from the CLI](#driving-multi-node-from-the-cli)
   is the multi-node counterpart.
 - **[Docker images](../getting-started/docker.md)** — full reference
   for the dev and runtime images, including the multi-node
-  CLUSTER/NO_AUTH env-var surface on the runtime image and the
+  `--cluster` / `--no-auth` options on the runtime image and the
   `--init` / HEALTHCHECK plumbing.

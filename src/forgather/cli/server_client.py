@@ -86,11 +86,7 @@ class ServerClient:
     def __init__(self, base_url=None, timeout=30.0):
         import requests
 
-        base = (
-            base_url
-            or os.environ.get("FORGATHER_SERVER_URL")
-            or _default_base_url()
-        )
+        base = base_url or os.environ.get("FORGATHER_SERVER_URL") or _default_base_url()
         self.base = base.rstrip("/")
         self.timeout = timeout
         self.session = requests.Session()
@@ -104,6 +100,12 @@ class ServerClient:
         #      urllib3's hostname-SAN check. The chain check is the
         #      actual security boundary on a private CA — see
         #      docs/operations/tls.md.
+        # Captured so the WebSocket path (stream_tty → wss://) can build an
+        # SSL context with the same trust material the requests session uses;
+        # otherwise the `wss` handshake falls back to the system trust store
+        # and rejects the self-signed cluster cert ("could not reach").
+        self._tls_bundle = None
+        self._verify_hostname = True
         if self.base.lower().startswith("https://"):
             try:
                 from forgather.tls import load_config
@@ -112,10 +114,10 @@ class ServerClient:
                 bundle = cfg.effective_bundle()
                 if bundle is not None:
                     self.session.verify = str(bundle)
+                    self._tls_bundle = str(bundle)
+                self._verify_hostname = cfg.verify_hostname
                 if not cfg.verify_hostname:
-                    self.session.mount(
-                        "https://", _NoHostnameHTTPSAdapter.build()
-                    )
+                    self.session.mount("https://", _NoHostnameHTTPSAdapter.build())
             except Exception:
                 pass
         self._token = _load_auth_token()
@@ -137,6 +139,18 @@ class ServerClient:
 
     def _check_response(self, r):
         if r.status_code == 401:
+            # A 401 carrying this tag came from an *upstream* server the
+            # forgather server was proxying to (a DiLoCo/dataset server whose
+            # stored token is stale), not from the forgather server itself.
+            # The fix is different — re-register the upstream token — so don't
+            # point the user at $FORGATHER_SERVER_TOKEN.
+            if r.headers.get("x-upstream-auth-failed"):
+                raise AuthRequired(
+                    "the forgather server's stored token for the upstream "
+                    "server was rejected. Re-register it with a fresh "
+                    "--auth-token (forgather diloco register …), or check the "
+                    "upstream server's auth."
+                )
             raise AuthRequired(self._auth_error_message())
         if not r.ok:
             try:
@@ -194,6 +208,22 @@ class ServerClient:
             )
         return self._check_response(r)
 
+    def ping(self):
+        """Cheap reachability probe for auto-detect.
+
+        Hits the unauthenticated ``/api/health`` endpoint with a short
+        timeout and returns ``True`` iff the orchestrator answers. Never
+        raises — callers use it to decide between the orchestrator path
+        and the direct-to-param-server path.
+        """
+        import requests
+
+        try:
+            r = self.session.get(self._url("/health"), timeout=min(self.timeout, 2.0))
+            return r.ok
+        except Exception:
+            return False
+
     # Queue
 
     def enqueue_job(
@@ -206,6 +236,7 @@ class ServerClient:
         requested_gpus=0,
         priority=0,
         dynamic_args=None,
+        dataset_source=None,
     ):
         body = {
             "project_dir": project_dir,
@@ -216,6 +247,12 @@ class ServerClient:
             "job_type": job_type,
             "job_params": job_params,
         }
+        # Only sent when set — the server treats a missing dataset_source
+        # as "local" (the EnqueueRequest default). Shapes:
+        #   {"kind": "auto"} | {"kind": "local"} |
+        #   {"kind": "server", "server_id": "local:<qid>" | "user:<id>"}
+        if dataset_source is not None:
+            body["dataset_source"] = dataset_source
         return self._post("/queue", body).json()
 
     def enqueue_training(
@@ -271,6 +308,12 @@ class ServerClient:
     def job_dump(self, job_id):
         return self._get(f"/jobs/{job_id}/tty").content
 
+    def job_tty_path(self, job_id):
+        """On-disk path of the job's captured TTY (server host), resolved by
+        the same get_record path as job_dump. Raises on 404 (no such job /
+        no TTY yet)."""
+        return self._get(f"/jobs/{job_id}/tty-path").json().get("tty_log_path")
+
     def job_delete(self, job_id):
         return self._delete(f"/jobs/{job_id}").json()
 
@@ -279,6 +322,19 @@ class ServerClient:
 
     def gc_jobs(self):
         return self._post("/jobs/gc").json()
+
+    def _ws_ssl_context(self):
+        """SSL context for wss:// matching the requests session's trust:
+        the shared CA bundle (so self-signed cluster certs validate), with
+        the hostname-SAN check disabled when the config sets
+        verify_hostname=False (the LAN default) — chain validation is the
+        real boundary on a private CA."""
+        import ssl
+
+        ctx = ssl.create_default_context(cafile=self._tls_bundle)
+        if not self._verify_hostname:
+            ctx.check_hostname = False
+        return ctx
 
     async def stream_tty(self, job_id, follow=True):
         import websockets
@@ -291,8 +347,17 @@ class ServerClient:
         if self._token:
             qs += f"&token={quote(self._token)}"
         ws_url = self._ws_url(f"/jobs/{job_id}/tty") + qs
+        # For wss:// give websockets the same trust material the requests
+        # session uses — the shared CA bundle, hostname-SAN check disabled on
+        # the LAN default. Without this the handshake hits the system trust
+        # store and rejects the self-signed cluster cert (the `--follow`
+        # "could not reach" bug, while non-follow job_dump over requests
+        # works). ws:// needs no context.
+        connect_kwargs = {}
+        if ws_url.startswith("wss://"):
+            connect_kwargs["ssl"] = self._ws_ssl_context()
         try:
-            ws = await websockets.connect(ws_url)
+            ws = await websockets.connect(ws_url, **connect_kwargs)
         except OSError:
             raise ServerUnreachable(
                 f"could not reach forgather-server at {self.base}; is it running? (start with: forgather server)"
@@ -381,6 +446,7 @@ class ServerClient:
         rdzv_port=None,
         allow_version_mismatch=False,
         dataset_source=None,
+        diloco=None,
     ):
         """Fan out a multi-node training submit.
 
@@ -394,6 +460,14 @@ class ServerClient:
         dataset-source choice — e.g. ``{"kind": "auto"}`` for cluster
         auto-routing or ``{"kind": "server", "server_id": "..."}`` to
         pin to a specific known server.
+
+        ``diloco`` (optional) composes the bundle with DiLoCo: every
+        per-rank training job joins the named param-server as one
+        logical worker group (shared base ``worker_id``). Shape:
+        ``{"server_addr": str, "worker_id": str|None,
+        "heartbeat_interval": float|None}``. The master resolves
+        ``worker_id`` (auto-mints a memorable default when None) and
+        the server's bearer token so every peer authenticates uniformly.
         """
         body = {
             "project_dir": project_dir,
@@ -409,6 +483,8 @@ class ServerClient:
             body["rdzv_port"] = rdzv_port
         if dataset_source is not None:
             body["dataset_source"] = dataset_source
+        if diloco is not None:
+            body["diloco"] = diloco
         return self._post("/cluster/jobs/submit", body).json()
 
     def cluster_job_cancel(self, cluster_job_id):
@@ -423,6 +499,15 @@ class ServerClient:
         before kicking off cluster-mode training.
         """
         return self._get("/cluster/dataset_inventory").json()
+
+    def cluster_dataset_routing(self):
+        """Whether cluster ``auto`` dataset routing has anything to route to.
+
+        Returns ``{has_servers: bool|None, detail: str}``; ``has_servers``
+        is ``False`` only when the cluster is confirmed to have no dataset
+        server configured.
+        """
+        return self._get("/cluster/dataset_routing").json()
 
     def cluster_dataset_resolve(self, dataset_id):
         """Ask the master's router which server it would pick for ``path``.
@@ -447,3 +532,73 @@ class ServerClient:
         """
         path = f"/cluster/dataset_server_proxy/{server_id}/{op}"
         return self._get(path).json()
+
+    # DiLoCo (the orchestrator proxies to upstream parameter servers,
+    # resolving each upstream's bearer + TLS verification on our behalf —
+    # so these only need the orchestrator's own auth, already configured).
+
+    def list_diloco_servers(self):
+        """Unified list: locally-spawned + registered (+ cluster) servers."""
+        return self._get("/diloco/servers").json()
+
+    def list_diloco_registry(self):
+        """Just the user-registered external entries."""
+        return self._get("/diloco/registry").json()
+
+    def add_diloco_registry(
+        self, *, base_url, label=None, auth_token=None, verify_tls=True
+    ):
+        body = {"base_url": base_url, "verify_tls": verify_tls}
+        if label:
+            body["label"] = label
+        if auth_token:
+            body["auth_token"] = auth_token
+        return self._post("/diloco/registry", body).json()
+
+    def delete_diloco_registry(self, entry_id):
+        return self._delete(f"/diloco/registry/{entry_id}").json()
+
+    def generate_diloco_worker_names(self, count, exclude=None):
+        return self._post(
+            "/diloco/generate-worker-names",
+            {"count": int(count), "exclude": list(exclude or [])},
+        ).json()
+
+    def diloco_server_status(self, base):
+        return self._get(f"/diloco/server-status?base={quote(base, safe='')}").json()
+
+    def diloco_server_info(self, base):
+        return self._get(f"/diloco/server-info?base={quote(base, safe='')}").json()
+
+    def diloco_known_workers(self, base):
+        return self._get(f"/diloco/known-workers?base={quote(base, safe='')}").json()
+
+    def diloco_work_queues(self, base):
+        return self._get(f"/diloco/work-queues?base={quote(base, safe='')}").json()
+
+    def diloco_stats_history(self, base, max_points=2000):
+        return self._get(
+            f"/diloco/stats-history?base={quote(base, safe='')}"
+            f"&max_points={int(max_points)}"
+        ).json()
+
+    def diloco_work_queue(self, base, dataset_id, shuffle_seed):
+        return self._get(
+            f"/diloco/work-queue?base={quote(base, safe='')}"
+            f"&dataset_id={quote(str(dataset_id), safe='')}"
+            f"&shuffle_seed={int(shuffle_seed)}"
+        ).json()
+
+    def diloco_server_control(
+        self, action, base, command=None, worker_id=None, token_budget=None
+    ):
+        body = {}
+        if command is not None:
+            body["command"] = command
+        if worker_id is not None:
+            body["worker_id"] = worker_id
+        if token_budget is not None:
+            body["token_budget"] = token_budget
+        return self._post(
+            f"/diloco/server-control/{action}?base={quote(base, safe='')}", body
+        ).json()

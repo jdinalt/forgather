@@ -3,9 +3,10 @@ import { useQuery } from "@tanstack/react-query";
 import ReactMarkdown from "react-markdown";
 import type { Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { remarkMathPlugins, withMath } from "../markdown-math";
 import rehypeSlug from "rehype-slug";
 
-import { api, IpynbCell } from "../api";
+import { api, DocsSearchHit, DocsSearchMode, IpynbCell } from "../api";
 import { ContextMenu } from "./ContextMenu";
 
 interface Props {
@@ -23,6 +24,9 @@ interface Props {
   canGoBack: boolean;
   /** Pop the parent's docs-history stack. */
   onBack: () => void;
+  /** Navigate to the landing page, pushing the current doc onto the back-stack
+   *  (so Back returns here). Disabled when already at the landing page. */
+  onHome: () => void;
   /** When the parent pops a Back-stack entry it captures the saved
    *  scrollTop here. ``DocsPanel`` applies it once the popped page's
    *  content has finished rendering (so the scrollable area is tall
@@ -146,6 +150,7 @@ export function DocsPanel({
   onEdit,
   canGoBack,
   onBack,
+  onHome,
   restoreScrollTop,
   onScrollRestored,
 }: Props) {
@@ -345,7 +350,16 @@ export function DocsPanel({
     >
       <div className="docs-pane-header">
         <button
-          className="docs-pane-back"
+          className="docs-pane-nav"
+          onClick={onHome}
+          disabled={path === null}
+          title={path === null ? "Already at the docs home" : "Docs home"}
+          aria-label="Docs home"
+        >
+          ⌂
+        </button>
+        <button
+          className="docs-pane-nav docs-pane-back"
           onClick={onBack}
           disabled={!canGoBack}
           title={canGoBack ? "Back" : "No previous doc"}
@@ -356,6 +370,7 @@ export function DocsPanel({
         <span className="docs-pane-path" title={headerPath}>
           {headerPath}
         </span>
+        <DocsSearchBox onNavigate={onNavigate} />
       </div>
       <div className="docs-pane-split">
         {toc.length > 1 && (
@@ -399,6 +414,173 @@ export function DocsPanel({
   );
 }
 
+const DOCS_SEARCH_MODE_KEY = "forgather.docs.searchMode";
+
+function loadSearchMode(): DocsSearchMode {
+  try {
+    const v = localStorage.getItem(DOCS_SEARCH_MODE_KEY);
+    if (v === "keyword" || v === "vector" || v === "hybrid") return v;
+  } catch {
+    /* ignore */
+  }
+  return "keyword";
+}
+
+/** Search the docs corpus from the Docs header. Submits to /api/docs/search
+ *  (debounced) and shows ranked excerpts; clicking one navigates the Docs view.
+ *  A mode toggle (keyword / vector / hybrid) lets the user A/B the rankers;
+ *  vector/hybrid are gated on a prebuilt index and fall back to keyword. */
+function DocsSearchBox({ onNavigate }: { onNavigate: (path: string) => void }) {
+  const [q, setQ] = useState("");
+  const [hits, setHits] = useState<DocsSearchHit[] | null>(null);
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [mode, setMode] = useState<DocsSearchMode>(loadSearchMode);
+  const [ranMode, setRanMode] = useState<DocsSearchMode | null>(null);
+  const [vectorAvailable, setVectorAvailable] = useState<boolean | null>(null);
+  const boxRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(DOCS_SEARCH_MODE_KEY, mode);
+    } catch {
+      /* ignore */
+    }
+  }, [mode]);
+
+  // Debounced search; min 2 chars. A request token guards against
+  // out-of-order responses clobbering a newer query's results. Re-runs when
+  // the mode changes so the user can A/B the same query.
+  const seqRef = useRef(0);
+  useEffect(() => {
+    const term = q.trim();
+    if (term.length < 2) {
+      setHits(null);
+      setBusy(false);
+      setRanMode(null);
+      setOpen(false); // don't leave an empty results box floating
+      return;
+    }
+    setBusy(true);
+    const mySeq = ++seqRef.current;
+    const t = setTimeout(() => {
+      api
+        .docsSearch(term, mode)
+        .then((r) => {
+          if (seqRef.current !== mySeq) return; // a newer query superseded us
+          setHits(r.hits);
+          setRanMode(r.mode);
+          setVectorAvailable(r.vector_available);
+          setOpen(true);
+        })
+        .catch(() => {
+          if (seqRef.current === mySeq) setHits([]);
+        })
+        .finally(() => {
+          if (seqRef.current === mySeq) setBusy(false);
+        });
+    }, 250);
+    return () => clearTimeout(t);
+  }, [q, mode]);
+
+  // Close the results when clicking outside the box.
+  useEffect(() => {
+    if (!open) return;
+    const onDocMouseDown = (e: MouseEvent) => {
+      if (boxRef.current && !boxRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocMouseDown);
+    return () => document.removeEventListener("mousedown", onDocMouseDown);
+  }, [open]);
+
+  const choose = (path: string) => {
+    // Keep the query + results so the user can explore multiple hits without
+    // retyping — just close the dropdown (re-focusing the input reopens it).
+    setOpen(false);
+    onNavigate(path);
+  };
+
+  // Vector/hybrid requested but keyword actually ran. Only meaningful once the
+  // request has COMPLETED: while a search is in flight, ``ranMode`` still holds
+  // the PREVIOUS search's mode, so comparing it to the live ``mode`` during the
+  // first vector query — when the embedding model is loading (several seconds) —
+  // would flash a false "no vector index" banner before the real vector results
+  // arrive. Gating on ``!busy`` keeps the banner for genuine fallbacks only.
+  const fellBack = !busy && ranMode !== null && ranMode !== mode;
+
+  return (
+    <div className="docs-search" ref={boxRef}>
+      <input
+        className="docs-search-input"
+        type="search"
+        placeholder="Search docs…"
+        value={q}
+        onChange={(e) => setQ(e.target.value)}
+        onFocus={() => hits && setOpen(true)}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") setOpen(false);
+        }}
+        aria-label="Search docs"
+      />
+      <select
+        className="docs-search-mode"
+        value={mode}
+        onChange={(e) => setMode(e.target.value as DocsSearchMode)}
+        title={
+          vectorAvailable === false
+            ? "Vector/hybrid need a prebuilt index (forgather docs index)"
+            : "Search mode"
+        }
+        aria-label="Search mode"
+      >
+        <option value="keyword">Keyword</option>
+        <option value="vector">Vector</option>
+        <option value="hybrid">Hybrid</option>
+      </select>
+      {open && (
+        <div className="docs-search-results">
+          {busy && <div className="docs-search-state muted">Searching…</div>}
+          {fellBack && (
+            <div className="docs-search-state muted">
+              {vectorAvailable === false ? (
+                <>
+                  No vector index — showing keyword results. Build one with
+                  <code> forgather docs index</code>.
+                </>
+              ) : (
+                // Index exists but the run still fell back — the embedding model
+                // wasn't ready (it loads lazily on the first query) or embedding
+                // failed. Don't claim the index is missing.
+                <>
+                  Vector model not ready — showing keyword results. Try again in
+                  a moment, or check <code>forgather docs search --mode vector -v</code>.
+                </>
+              )}
+            </div>
+          )}
+          {!busy && hits && hits.length === 0 && (
+            <div className="docs-search-state muted">No matches.</div>
+          )}
+          {hits &&
+            hits.map((h) => (
+              <button
+                key={h.path}
+                className="docs-search-hit"
+                onClick={() => choose(h.path)}
+                title={h.rel}
+              >
+                <span className="docs-search-hit-rel">{h.rel}</span>
+                <span className="docs-search-hit-excerpt">{h.excerpt}</span>
+              </button>
+            ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 interface MarkdownProps {
   source: string;
   docDir: string;
@@ -409,7 +591,7 @@ interface MarkdownProps {
 
 function DocMarkdown({ source, docDir, docPath, onNavigate, onEdit }: MarkdownProps) {
   const components = useMemo<Components>(
-    () => ({
+    () => withMath({
       img({ src, alt, ...rest }) {
         if (!src) return null;
         if (isExternalUrl(src)) {
@@ -536,7 +718,7 @@ function DocMarkdown({ source, docDir, docPath, onNavigate, onEdit }: MarkdownPr
 
   return (
     <ReactMarkdown
-      remarkPlugins={[remarkGfm]}
+      remarkPlugins={[remarkGfm, ...remarkMathPlugins]}
       rehypePlugins={[rehypeSlug]}
       components={components}
     >

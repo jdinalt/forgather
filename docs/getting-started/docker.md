@@ -10,7 +10,7 @@ Two images, distinct roles:
 | **Mutability** | Mutable (host-clone bind-mount, edits go live) | **Immutable by design** (build once, distribute identical) |
 | **Networking default** | `--network host` (Linux only) | Bridge with `-p 8765:8765` (portable) |
 | **Multi-node** | `--network host` works out of the box | `NETWORK=host` opt-in required |
-| **User identity** | Host operator's UID/GID/name baked in at build time via `docker/build` build args | Fixed in-container user (`forgather`, UID 1000), remapped to host's PUID/PGID at container start via `gosu` |
+| **User identity** | Host operator's UID/GID/name baked in at build time via `./fgd build` build args | Fixed in-container user (`forgather`, UID 1000), remapped to host's PUID/PGID at container start via `gosu` |
 | **Distributable** | **No** — scoped to the user who built it (single-host, single-user) | Yes — build once, deploy anywhere |
 
 The two images share the entrypoint script (`docker/entrypoint.sh`)
@@ -36,63 +36,154 @@ remap at container start.
 ## Quick start
 
 ```bash
-# Dev image (tag defaults to forgather-dev:<your-host-username>):
-docker/build                   # build forgather-dev:dinalt (or similar)
-docker/run                     # interactive shell, repo bind-mounted
-
-# Runtime image:
-docker/runtime/build.sh           # build forgather:latest
-docker/runtime/run.sh             # starts the server, prints clickable URL
+./fgd build              # build the dev image (forgather-dev:<your-host-username>)
+./fgd server             # start the container + Forgather server; prints a logged-in URL
 ```
+
+Open the printed `http://127.0.0.1:8765/?token=...` URL in a browser.
+The server keeps running in the background; `./fgd shell` opens a shell
+in the same container (the repo is bind-mounted at the same path, the
+venv is on `PATH`, GPUs are visible), and `./fgd server stop` /
+`./fgd down` stop the server / the container.
+
+For the runtime image, add `--runtime`:
+
+```bash
+./fgd --runtime build               # build forgather:latest
+./fgd --runtime server --tls-init   # start the container (the server is its main process); prints the URL
+```
+
+The runtime container's server listens on `0.0.0.0`, which the server
+refuses without TLS. The first start chooses: `--tls-init` serves HTTPS
+with a local CA, `--insecure` serves plaintext HTTP for a protected
+LAN. Without either (and no TLS state already in the state volume) the
+server exits at startup, and `./fgd` shows its log and these two
+options.
 
 The first build of either image pulls ~3 GB of dependencies (PyTorch
 and friends); rebuilds reuse the layer cache.
-
-For the dev image, you'll land in a bash shell at the repo path with
-the venv on `PATH`, GPU access (`--gpus all`), and host networking.
-`forgather ls -r` works out of the box.
-
-For the runtime image, the script waits for the server to write its
-auth token, then prints `http://127.0.0.1:8765/?token=<token>` —
-open that in a browser to land in a logged-in session.
 
 ---
 
 ## CLI reference
 
-The `docker/` helpers are thin wrappers around `docker build` and
-`docker run`. This section is the authoritative listing of every
-flag and env var. For the conceptual context behind each (e.g. why
-the PUID/PGID remap exists, why mDNS needs `--network host`,
-why the runtime image is immutable by design), see [Shared
-concerns](#shared-concerns), [Dev image specifics](#dev-image-specifics),
-and [Runtime image specifics](#runtime-image-specifics) below.
-
-Every script accepts `-h` / `--help` and prints its own usage from
-the script's docstring header. Help is read-only — it never builds,
-creates, or modifies anything.
-
-### `docker/build` — build the dev image
+`./fgd` (repo root) is the single entry point for both images. It
+calls the per-image scripts under `docker/` (`docker/build`,
+`docker/run`, `docker/runtime/build.sh`, `docker/runtime/run.sh`),
+which are internal: invoked directly they still work but print a
+deprecation note. This section lists every command, flag and env var.
+For the conceptual context behind each (e.g. why the PUID/PGID remap
+exists, why mDNS needs `--network host`, why the runtime image is
+immutable by design), see [Shared concerns](#shared-concerns),
+[Dev image specifics](#dev-image-specifics), and
+[Runtime image specifics](#runtime-image-specifics) below.
 
 ```text
-docker/build [TAG] [--claude] [-- DOCKER_BUILD_ARGS...]
-docker/build -h | --help
+./fgd [--runtime] <command> [args...]
+./fgd help
+```
+
+`--runtime` selects the runtime image; the default is the dev image.
+Set `FGD_IMAGE=runtime` (e.g. in the
+[persistent overrides file](#persistent-overrides)) to make the
+runtime image the default; `--dev-image` then selects the dev image.
+
+### Commands
+
+| Command | Dev image | Runtime image |
+| - | - | - |
+| `build [ARGS...]` | Build the dev image; ARGS go to the [dev build](#build-the-dev-image). | Build the runtime image; ARGS go to the [runtime build](#build-the-runtime-image). |
+| `server [start] [-- SERVER_ARGS...]` | Create/start the container if needed, run `forgather server` in it in the background, wait until it answers, print its URL. Left alone if already running. With no `SERVER_ARGS` this is exactly `forgather server` run inside the container, configured by its [config file](#configuring-the-dev-image-server); `SERVER_ARGS` override it, mainly for debugging. | Create/start the container (the server is its main process) and print its URL. Server settings are [container options](#runtime-container-settings) (`--cluster`, `--no-auth`, ...), applied at creation. |
+| `server stop` | Stop the server; the container keeps running. | Stop the container. |
+| `server restart [-- SERVER_ARGS...]` | Stop, then start the server (e.g. to pick up code changes). | Stop and start the container. |
+| `server status` | Is the server running? | Container state. |
+| `url` | Print the logged-in URL of the running server. | Same. |
+| `logs [-f]` | Show (`-f`: follow) the server log, `~/.local/state/forgather/fgd-server-<container>.log` (owner-only: it contains the login URL). | `docker logs -f` — server and entrypoint output. |
+| `shell` | Interactive `bash -l` at the repo path. | Diagnostic `bash -l` as the in-image `forgather` user. |
+| `exec CMD [ARGS...]` | Run a command in the container (a TTY is allocated only when attached to one, so it also works in scripts). | Same, as the `forgather` user. |
+| `up` | Create or start the container without starting a server or a shell. | Create or start the container. |
+| `down` | Stop the container (and the server in it); the filesystem is kept. | Same; the state volume persists. |
+| `rm` | Stop and remove the container. | Same. The state volume is NOT removed — destroy that explicitly with `docker volume rm forgather-state`. |
+| `recreate` | Remove and create the container afresh. Accepts the [container options](#dev-container-settings); required for a change of options to take effect, and to roll forward to a rebuilt image. | Same. |
+| `tls-init [ARGS...]` | Set up TLS (see [Serving HTTPS](#serving-https)): runs `forgather tls init ARGS` in the container — creates a local CA and a server certificate for the host's auto-detected names and IPs, and turns TLS on. ARGS: `--hostname NAME` / `--ip IP` (extra names, repeatable), `--force` (replace the CA). Takes effect at the next server start. | Same, in the state volume; restart with `./fgd --runtime server restart`. |
+| `status` | Container state, image, network mode, started-at; plus server state. | Container state, image, network mode, started-at. |
+| `help` | Print usage. | |
+
+#### Configuring the dev-image server
+
+`./fgd server` runs `forgather server`, which reads its settings from
+`~/.config/forgather/server/server_config.yaml` (created with commented
+defaults on first start; the dev container shares your home directory,
+so it is the same file inside and outside the container). Set the
+server's options there — host, port, cluster name, auth, and so on —
+rather than on the `./fgd` command line. `./fgd` reads the host and
+port from the same file to find the server and print its URL.
+Arguments after `--` (`./fgd server -- --log-level DEBUG`) are passed
+to `forgather server` and override the file for that run, as they
+would on its own command line.
+
+The dev container is long-lived: its main process is `sleep infinity`,
+so logging out of a shell does not stop it, and a server started with
+`./fgd server` keeps running across shells. A server started by hand
+from `./fgd shell` works too; `./fgd server` detects a server
+already answering on its port and leaves it alone, but `server stop`
+only stops servers that `./fgd server` started.
+
+Under bridge networking (`--network bridge`) the dev-image server must
+bind `0.0.0.0` inside the container for the port forward to reach it,
+and `./fgd server` passes `-H 0.0.0.0` unless the server's config file
+(or its arguments) sets a host. The server refuses a non-loopback bind
+without TLS; set up TLS (`./fgd tls-init`, below) or opt into
+plaintext explicitly (`insecure: true` in the config file, or
+`./fgd server -- --insecure`).
+The default host networking binds loopback and needs neither.
+
+#### Serving HTTPS
+
+Out of the box the dev-image server listens on `127.0.0.1:8765` over
+HTTP: reachable from a browser on the same machine only. To reach it
+from other machines, serve HTTPS on the network:
+
+```bash
+./fgd tls-init           # once: local CA + server certificate, TLS on
+# in ~/.config/forgather/server/server_config.yaml:
+#   args:
+#     host: 0.0.0.0
+./fgd server restart     # the printed URL is now https://
+```
+
+The certificate covers the names and IPs `forgather tls init` detects
+in the container — this machine's, under the default host networking.
+Under bridge networking `./fgd tls-init` adds this machine's hostname;
+add any other name browsers will use with `--hostname` / `--ip`.
+Browsers warn until they trust the CA; copy
+`~/.config/forgather/tls/ca/ca.crt` (public, no key) to the browser's
+machine and install it — see
+[Trusting the CA from a browser](../operations/tls.md#trusting-the-ca-from-a-browser).
+The [server walkthrough](../guides/forgather-server-walkthrough.md#reaching-a-remote-host)
+covers remote access step by step, including the SSH-tunnel
+alternative.
+
+### Build the dev image
+
+```text
+./fgd build [TAG] [--claude] [--cpu] [-- DOCKER_BUILD_ARGS...]
+./fgd build --help
 ```
 
 Build the dev image (`Dockerfile`). The image is **single-user and
-host-scoped**: `docker/build` reads `id -u` / `id -g` / `id -un`
-from the calling shell and passes them as `USER_UID` / `USER_GID` /
-`USER_NAME` build args, baking the host operator's identity directly
-into the image. There's no runtime usermod / gosu drop — the in-
-container user IS the host user from container start. (For the
-build-once-deploy-everywhere, user-agnostic story, use
-`docker/runtime/build.sh` instead.)
+host-scoped**: the build reads `id -u` / `id -g` / `id -un` from the
+calling shell and passes them as `USER_UID` / `USER_GID` / `USER_NAME`
+build args, baking the host operator's identity directly into the
+image. There's no runtime usermod / gosu drop — the in-container user
+IS the host user from container start. (For the
+build-once-deploy-everywhere, user-agnostic story, use the runtime
+image instead.)
 
-After the docker build succeeds, `build.sh` runs `./build-webui.sh`
-in a transient container against your host clone so the SPA `dist/`
-is ready before `docker/run` is invoked. Skip with
-`SKIP_WEBUI_BUILD=1` (e.g. when iterating on the SPA via
-`npm run dev`).
+After the docker build succeeds, the build runs `./build-webui.sh` in a
+transient container against your host clone so the SPA `dist/` is
+ready before the server starts. Skip with `SKIP_WEBUI_BUILD=1` (e.g.
+when iterating on the SPA via `npm run dev`).
 
 The post-step renames the inactive platform's install to
 `tools/forgather_server/webui/.node_modules-<that-platform>/` and
@@ -109,21 +200,22 @@ The default tag is `forgather-dev:<host-username>` so multiple
 operators on a shared host don't collide on a single
 `forgather-dev:latest` tag.
 
-`docker/build` refuses to run as `uid 0` — baking root into the
-image would collide with the existing in-image root account. Re-run
-as a regular user, or use the runtime image which is user-agnostic.
+The build refuses to run as `uid 0` — baking root into the image would
+collide with the existing in-image root account. Re-run as a regular
+user, or use the runtime image which is user-agnostic.
 
 **Positional argument**
 
 | Arg | Default | Notes |
 | - | - | - |
-| `TAG` | `forgather-dev:<host-username>` | Image tag. Combine with `IMAGE=` on `docker/run` to use a non-default build. |
+| `TAG` | `forgather-dev:<host-username>` | Image tag. Combine with `IMAGE=` when creating the container to use a non-default build. |
 
 **Flags**
 
 | Flag | Effect |
 | - | - |
 | `--claude` | Bake in Claude Code (`@anthropic-ai/claude-code`) via npm global. Off by default; the bind-mounted `$HOME` already exposes a host-side install if you have one. |
+| `--cpu` | CPU-only torch: a much smaller image with no `nvidia-*` libraries, for CI, docs, or GPU-less hosts. Pair with `GPUS=none`. |
 | `--` | Separator: everything after passes through to `docker build` (e.g. `--no-cache`, `--progress=plain`). |
 | `-h` / `--help` | Print usage and exit. |
 
@@ -136,74 +228,57 @@ as a regular user, or use the runtime image which is user-agnostic.
 **Examples**
 
 ```bash
-docker/build                                   # default tag
-docker/build forgather-dev:experiment          # custom tag
-docker/build --claude                          # bake in Claude Code
-docker/build -- --no-cache                     # force a clean rebuild
-docker/build forgather-dev:claude --claude -- --no-cache
-SKIP_WEBUI_BUILD=1 docker/build                # no SPA post-step
+./fgd build                                    # default tag
+./fgd build forgather-dev:experiment           # custom tag
+./fgd build --claude                           # bake in Claude Code
+./fgd build --cpu                              # CPU-only image
+./fgd build -- --no-cache                      # force a clean rebuild
+./fgd build forgather-dev:claude --claude -- --no-cache
+SKIP_WEBUI_BUILD=1 ./fgd build                 # no SPA post-step
 ```
 
-### `docker/run` — launch / attach the dev container
+### Dev container settings
 
-```text
-docker/run                       # interactive bash, create-or-attach
-docker/run COMMAND [ARG...]      # one-shot command in the same container
-docker/run --status | --stop | --rm | --recreate
-docker/run -h | --help
-```
+Options of `./fgd up`, `./fgd server` and `./fgd recreate` (`--name`
+goes before the command). They apply when the container is created —
+use `./fgd recreate <options>` to change an existing container; `./fgd`
+warns when options are given for a container that already exists. The
+`docker.env` column names the variable that sets the same default in
+the [persistent overrides file](#persistent-overrides); an option on
+the command line wins over it.
 
-Long-lived container: first invocation creates it detached
-(`sleep infinity` as PID 1); subsequent invocations re-attach via
-`docker exec`. Logging out of an interactive shell does NOT stop
-the container, so anything started in one session keeps running and
-can be inspected from another terminal.
-
-**Subcommands**
-
-| Subcommand | Effect |
-| - | - |
-| (none) | Create or attach (start if stopped). Default command: interactive `bash -l`. |
-| `COMMAND ARGS` | One-shot command in the same container. The container is created or started first if needed. |
-| `--status` | Print container state, image tag, network mode, started-at timestamp. |
-| `--stop` | Stop the container; keep the filesystem (re-attach later picks up where you left off). |
-| `--rm` | Stop and remove. Next `docker/run` recreates from scratch. |
-| `--recreate` | Stop + remove + create fresh. Required when env-var overrides change after first create (e.g. you added an `EXTRA_MOUNTS` and want it to take effect). |
-| `-h` / `--help` | Print usage and exit. |
-
-**Env vars** *(applied at container CREATE time only — overrides on re-attach are ignored)*
-
-| Var | Default | Effect |
-| - | - | - |
-| `IMAGE` | `forgather-dev:<host-username>` | Image to run. Combine with `docker/build TAG` to test a different build. |
-| `NAME` | `forgather-dev-${USER}` | Container name. Useful when running multiple variants side-by-side. |
-| `GPUS` | `all` | Passed to `--gpus`. `none` disables GPU access; `'"device=0,1"'` exposes a subset (note the inner quotes — required for the docker CLI to parse the device list). |
-| `NETWORK` | `host` | `host` or `bridge`. Host networking is Linux-only and the most ergonomic; bridge wraps with explicit `-p` forwards. |
-| `HOST_BIND` | `127.0.0.1` | Bridge mode only — host interface to bind forwards to. Set to `0.0.0.0` for LAN access. |
-| `EXTRA_PORTS` | _empty_ | Bridge mode only — extra `-p` mappings (e.g. `'-p 5173:5173'` for a Vite dev server). Ignored under host networking with a warning. |
-| `EXTRA_MOUNTS` | _empty_ | Extra `-v` arguments (e.g. `'-v /scratch:/scratch'`). |
-| `FORGATHER_DOCKER_CONFIG` | `~/.config/forgather/docker.env` | Path to the [persistent overrides file](#persistent-overrides) (see below). |
+| Option | `docker.env` | Default | Effect |
+| - | - | - | - |
+| `--name NAME` *(before the command)* | `NAME` | `forgather-dev-${USER}` | Container name. Useful when running multiple variants side-by-side — pass the same `--name` to every `./fgd` command for that container. |
+| `--image TAG` | `IMAGE` | `forgather-dev:<host-username>` | Image to run. Combine with `./fgd build TAG` to test a different build. |
+| `--gpus SPEC` | `GPUS` | `all` | `all`, `none` (no GPU access; required on hosts without an NVIDIA driver), or a device list such as `0,1`. In `docker.env`, a device list needs the quoting `docker --gpus` expects: `'"device=0,1"'`. |
+| `--network MODE` | `NETWORK` | `host` | `host` or `bridge`. Host networking is Linux-only and the most ergonomic; bridge publishes the service ports (8765, 8137, 6006, 8000) explicitly. |
+| `--bind ADDR` | `HOST_BIND` | `127.0.0.1` | Bridge mode only — host address the ports are published on. `0.0.0.0` exposes them on the LAN. |
+| `--port [ADDR:]HOST:CTR` or `--port PORT` | `EXTRA_PORTS` (raw `-p` args) | _none_ | Bridge mode only — publish an extra port, e.g. `--port 5173` for a Vite dev server (`PORT` alone publishes the same number on both sides). Repeatable. `ADDR` defaults to the `--bind` address. Ignored, with a warning, under host networking. |
+| `--mount SRC[:DST]` | `EXTRA_MOUNTS` (raw `-v` args) | _none_ | Bind-mount a host path, e.g. `--mount /scratch`. A relative `SRC` is resolved against the current directory; `DST` (absolute) defaults to `SRC`. Repeatable; adds to the `docker.env` mounts. Paths can't contain whitespace. |
 
 **Examples**
 
 ```bash
-docker/run                                     # interactive shell
-docker/run forgather ls -r                     # one-shot command
-docker/run --status                            # state probe
-docker/run --recreate                          # roll forward to a new image
+./fgd server                                   # container + server, prints URL
+./fgd server -- --log-level DEBUG              # override the config file (debugging)
+./fgd shell                                    # interactive shell
+./fgd exec forgather ls -r                     # one-shot command
+./fgd status                                   # state probe
+./fgd recreate                                 # roll forward to a new image
 
-GPUS=none docker/run                           # CPU only
-GPUS='"device=0,1"' docker/run                 # subset of GPUs
-EXTRA_MOUNTS='-v /mnt/rust:/mnt/rust' docker/run --recreate
-NETWORK=bridge HOST_BIND=0.0.0.0 docker/run --recreate
-IMAGE=forgather-dev:experiment docker/run --recreate
+./fgd recreate --gpus none                      # CPU only
+./fgd recreate --gpus 0,1                       # subset of GPUs
+./fgd recreate --mount /mnt/rust
+./fgd recreate --network bridge --bind 0.0.0.0
+./fgd recreate --image forgather-dev:experiment
 ```
 
-### `docker/runtime/build.sh` — build the runtime (distributable) image
+### Build the runtime image
 
 ```text
-docker/runtime/build.sh [TAG] [-- DOCKER_BUILD_ARGS...]
-docker/runtime/build.sh -h | --help
+./fgd --runtime build [TAG] [--cpu] [-- DOCKER_BUILD_ARGS...]
+./fgd --runtime build --help
 ```
 
 Build the runtime image (`Dockerfile.runtime`). Source comes from
@@ -216,7 +291,7 @@ copies to N nodes.
 
 | Arg | Default | Notes |
 | - | - | - |
-| `TAG` | `forgather:latest` | Image tag. Use a versioned tag for distribution (e.g. `ghcr.io/jdinalt/forgather:1.2.0`). |
+| `TAG` | `forgather:latest` | Image tag. Use a versioned tag for distribution (e.g. `ghcr.io/jdinalt/forgather:1.3.0`). |
 
 **Env vars**
 
@@ -224,23 +299,24 @@ copies to N nodes.
 | - | - | - |
 | `FORGATHER_GIT_URL` | `https://github.com/jdinalt/forgather.git` | Repo to clone. Override to build from a fork. |
 | `FORGATHER_GIT_REF` | `dev` | Branch / tag / SHA to check out. Pin to a release tag (e.g. `v1.0.0`) for reproducible distribution. |
-| `FORGATHER_SOURCE_DIR` | _unset_ | Air-gap mode: instead of `git clone`, copy the source from this path inside the build context. Threaded through only when invoking `docker build` directly (the wrapper script does not pass it). |
+| `FORGATHER_SOURCE_DIR` | _unset_ | Air-gap mode: instead of `git clone`, copy the source from this path inside the build context. Threaded through only when invoking `docker build` directly (`./fgd` does not pass it). |
 
 **Flags / passthrough**
 
 | Flag | Effect |
 | - | - |
+| `--cpu` | CPU-only torch (smaller image, no `nvidia-*` libraries). |
 | `--` | Separator: everything after passes through to `docker build`. |
 | `-h` / `--help` | Print usage and exit. |
 
 **Examples**
 
 ```bash
-docker/runtime/build.sh                                       # default tag, dev branch
-docker/runtime/build.sh ghcr.io/me/forgather:1.1.0           # custom tag
-FORGATHER_GIT_REF=v1.0.0 docker/runtime/build.sh             # pin a release
-FORGATHER_GIT_REF=feature/foo docker/runtime/build.sh        # iterate on a branch
-docker/runtime/build.sh -- --no-cache                        # force clean rebuild
+./fgd --runtime build                                         # default tag, dev branch
+./fgd --runtime build ghcr.io/me/forgather:1.1.0              # custom tag
+FORGATHER_GIT_REF=v1.0.0 ./fgd --runtime build                # pin a release
+FORGATHER_GIT_REF=feature/foo ./fgd --runtime build           # iterate on a branch
+./fgd --runtime build -- --no-cache                           # force clean rebuild
 
 # Air-gapped (no git access from the build context):
 docker build -t forgather:offline \
@@ -248,97 +324,84 @@ docker build -t forgather:offline \
     -f Dockerfile.runtime .
 ```
 
-### `docker/runtime/run.sh` — launch / manage the runtime container
+### Runtime container settings
 
-```text
-docker/runtime/run.sh
-docker/runtime/run.sh --status | --logs | --shell | --token
-docker/runtime/run.sh --stop | --rm | --recreate
-docker/runtime/run.sh --dev [PATH] --recreate
-docker/runtime/run.sh -h | --help
-```
+The container's command is `forgather server -H 0.0.0.0 -p 8765`
+(the container exits if this returns). The server refuses that bind
+without TLS, so a container needs `--tls-init`, `--insecure`, or TLS
+state already in its state volume (shared with the host, or baked into
+the image — see [TLS](../operations/tls.md#docker-runtime-image)).
+When the container is created, `./fgd` waits for the server to answer
+and prints a clickable token URL, or, if the server exits, its log and
+the remedy; `./fgd --runtime url` prints the URL again later.
 
-Default container command: `forgather server -H 0.0.0.0 -p 8765`
-(the container exits if this returns). On first start the script
-polls for the auth-token file the server writes and prints a
-clickable token URL.
+Options of `./fgd --runtime up`, `server` and `recreate`, applied when
+the container is created (as for the dev image; the `docker.env`
+column names the matching [persistent override](#persistent-overrides)):
 
-**Subcommands**
-
-| Subcommand | Effect |
-| - | - |
-| (none) | Create or attach. On create, the script polls for the auth-token file and prints `http://${HOST_BIND}:${PORT}/?token=...` (or the host-network equivalent). |
-| `--status` | Print container state, image, network mode, started-at timestamp. |
-| `--logs` | `docker logs -f` (follow). Use this when something goes wrong at startup — entrypoint output (`nvidia-smi` probe, etc.) lands here, not in your terminal. |
-| `--shell` | Diagnostic shell as the `forgather` user (`docker exec -u forgather -ti ... bash -l`). Has the venv on `PATH` so `forgather`, `python`, etc. work as expected. |
-| `--token` | Print the current auth token (re-reads from the persistent volume). Use after a restart, or when you need to script the token into another tool. |
-| `--stop` | Stop; keep the filesystem (state volume persists). |
-| `--rm` | Stop and remove the container. The state volume is NOT removed — destroy that explicitly with `docker volume rm forgather-state`. |
-| `--recreate` | Stop + remove + create fresh. Required to pick up env-var override changes. |
-| `--dev [PATH]` | DEBUG ONLY. Bind-mount a host-side forgather clone over `/opt/forgather/repo` so host-side edits go live without rebuilding. PATH defaults to the script's own repo root. Equivalent to `DEV=...`. See the runtime image's [`--dev` debug-only opt-in](#runtime-image-specifics) section below. |
-| `-h` / `--help` | Print usage and exit. |
-
-**Env vars** *(applied at container CREATE time only)*
-
-| Var | Default | Effect |
-| - | - | - |
-| `IMAGE` | `forgather:latest` | Image to run (e.g. `ghcr.io/me/forgather:1.1.0` for a versioned release). |
-| `NAME` | `forgather-server` | Container name. |
-| `NETWORK` | `bridge` | `bridge` (with `-p ${HOST_BIND}:${PORT}:8765`) or `host`. **Use `host` for multi-node** — Forgather's mDNS multicast cluster discovery doesn't traverse Docker bridge networks. Under host networking, `PORT`/`HOST_BIND`/`EXTRA_PORTS` are ignored. |
-| `PORT` | `8765` | Bridge only — host-side port forwarded to the server's 8765 inside the container. |
-| `HOST_BIND` | `127.0.0.1` | Bridge only — host interface for the forward. `0.0.0.0` exposes on the LAN; the auth token still gates. |
-| `GPUS` | `all` | Passed to `--gpus`. `none` for CPU-only; `'"device=0,1"'` for a subset. |
-| `HF_CACHE_HOST` | _unset_ | Opt-in bind-mount of a host HuggingFace cache into `/home/forgather/.cache/huggingface`. Lazily creates the host directory. Useful when you want to share downloads with a host-side install. |
-| `STATE_VOLUME` | `forgather-state` (named volume) | Mounted at `/home/forgather/.config/forgather` for auth-token / queue / GPU policy. Set to a host path for a bind-mount (e.g. share state with the dev image), or empty (`STATE_VOLUME=`) for ephemeral state (token rotates on every recreate). |
-| `EXTRA_MOUNTS` | _empty_ | Extra `-v` args. |
-| `EXTRA_PORTS` | _empty_ | Bridge mode only — extra `-p` mappings (e.g. `'-p 6006:6006'` for tensorboard). |
-| `CLUSTER` | _unset_ | When set, the server CMD becomes `forgather server -H 0.0.0.0 -p 8765 --cluster <name>`. **Use with `NETWORK=host`** — bridge networking breaks mDNS discovery. The script warns loudly when `CLUSTER` is set without `NETWORK=host`. |
-| `CLUSTER_ADDRESS` | _unset_ | When set with `CLUSTER`, appends `--cluster-address <ip>` (overrides the auto-detected interface IP advertised over mDNS). Useful behind NAT or with multiple network interfaces. |
-| `NO_AUTH` | _unset_ | When set, the server starts with `--no-auth` (no bearer-token gate). **Trusted-LAN only** — any host on the network can hit the API. Used by the multi-node smoke test to avoid token-fetching across N containers. |
-| `TLS_INIT` | _unset_ | When set, runs `forgather tls init` inside the container on first start (idempotent — no-op if TLS state is already provisioned in the mounted state volume). Convenient one-shot HTTPS bring-up. Full reference: [TLS](../operations/tls.md#docker-runtime-image). |
-| `DEV` | _unset_ | DEBUG-ONLY. `1` mounts `${REPO_ROOT}` over `/opt/forgather/repo`; a path mounts that path. Equivalent to the `--dev` flag. Triggers a prominent warning at container create. |
-| `FORGATHER_DOCKER_CONFIG` | `~/.config/forgather/docker.env` | Path to persistent overrides file. |
+| Option | `docker.env` | Default | Effect |
+| - | - | - | - |
+| `--name NAME` *(before the command)* | `NAME` | `forgather-server` | Container name. |
+| `--image TAG` | `IMAGE` | `forgather:latest` | Image to run (e.g. `ghcr.io/me/forgather:1.1.0` for a versioned release). |
+| `--network MODE` | `NETWORK` | `bridge` | `bridge` (publishing `--bind`:`--server-port` → 8765) or `host`. **Use `host` for multi-node** — Forgather's mDNS multicast cluster discovery doesn't traverse Docker bridge networks. Under host networking, `--server-port`, `--bind` and `--port` are ignored. |
+| `--server-port N` | `PORT` | `8765` | Bridge only — host port published for the server. |
+| `--bind ADDR` | `HOST_BIND` | `127.0.0.1` | Bridge only — host address the ports are published on. `0.0.0.0` exposes them on the LAN; the auth token still gates. |
+| `--gpus SPEC` | `GPUS` | `all` | `all`, `none`, or a device list such as `0,1`. |
+| `--hf-cache [PATH]` | `HF_CACHE_HOST` | _off_ | Bind-mount a host HuggingFace cache (default `~/.cache/huggingface`) at `/home/forgather/.cache/huggingface`, creating it if needed — to share downloads with a host-side install. |
+| `--state-volume VOL` | `STATE_VOLUME` | `forgather-state` (named volume) | Mounted at `/home/forgather/.config/forgather` for auth-token / queue / GPU policy. A host path bind-mounts it (e.g. to share state with the dev image); `''` means none — ephemeral state, and the token rotates on every recreate. |
+| `--mount SRC[:DST]` | `EXTRA_MOUNTS` | _none_ | Bind-mount a host path, as for the dev image. Repeatable. |
+| `--port [ADDR:]HOST:CTR` or `--port PORT` | `EXTRA_PORTS` | _none_ | Bridge only — publish an extra port (e.g. `--port 6006` for tensorboard). Repeatable. |
+| `--cluster NAME` | `CLUSTER` | _unset_ | Start the server with `--cluster NAME`. **Use with `--network host`** — bridge networking breaks mDNS discovery; a warning is printed otherwise. |
+| `--cluster-address IP` | `CLUSTER_ADDRESS` | _unset_ | With `--cluster`: the address advertised to peers over mDNS, overriding the auto-detected interface IP. Useful behind NAT or with multiple network interfaces. |
+| `--no-auth` | `NO_AUTH=1` | _off_ | Start the server with `--no-auth` (no bearer-token gate). **Trusted-LAN only** — any host on the network can hit the API. Used by the multi-node smoke test to avoid token-fetching across N containers. |
+| `--insecure` | `INSECURE=1` | _off_ | Start the server with `--insecure`: plaintext HTTP on its `0.0.0.0` bind. **Protected-LAN only** — the token and all traffic cross the network in cleartext. The alternative to `--tls-init` for a container without TLS state. |
+| `--tls-init` | `TLS_INIT=1` | _off_ | Run `forgather tls init` in the container on first start (a no-op if TLS state is already in the state volume). One-shot HTTPS bring-up. Full reference: [TLS](../operations/tls.md#docker-runtime-image). |
+| `--dev [PATH]` | `DEV` | _off_ | DEBUG ONLY. Mount this clone (or `PATH`) over `/opt/forgather/repo`; a prominent warning is printed at container create. See [`--dev`](#testing-fixes-without-rebuilding-dev-debug-only) below. |
 
 **Examples**
 
 ```bash
 # Single-node, default networking:
-docker/runtime/run.sh                             # create + start; prints token URL
-docker/runtime/run.sh --status                    # state probe
-docker/runtime/run.sh --token                     # re-read the auth token
-docker/runtime/run.sh --shell                     # diagnostic shell
-docker/runtime/run.sh --recreate                  # roll forward to a new image
-docker/runtime/run.sh --logs                      # follow server logs
+./fgd --runtime server --tls-init                 # create + start (HTTPS); prints token URL
+./fgd --runtime server --insecure                 # ... or plaintext, on a protected LAN
+./fgd --runtime status                            # state probe
+./fgd --runtime url                               # print the URL again
+./fgd --runtime shell                             # diagnostic shell
+./fgd --runtime recreate                          # roll forward to a new image
+./fgd --runtime logs                              # follow server logs
 
-# Multi-node:
-NETWORK=host CLUSTER=lab docker/runtime/run.sh
-NETWORK=host CLUSTER=lab CLUSTER_ADDRESS=192.168.1.27 \
-    docker/runtime/run.sh
+# Multi-node (each node also needs TLS state or --insecure; see the
+# TLS guide for sharing one CA across nodes):
+./fgd --runtime server --network host --cluster lab --insecure
+./fgd --runtime server --network host --cluster lab --insecure \
+    --cluster-address 192.168.1.27
 
 # Trusted-LAN testing without a token gate:
-NETWORK=host NO_AUTH=1 docker/runtime/run.sh
+./fgd --runtime server --network host --no-auth --insecure
 
 # Share state with the dev image (same auth token, queue, configs):
-STATE_VOLUME=$HOME/.config/forgather docker/runtime/run.sh
+./fgd --runtime server --state-volume $HOME/.config/forgather
 
 # Debug-only: mount a fork over the baked-in source and recreate:
-docker/runtime/run.sh --dev /home/me/forgather-fork --recreate
+./fgd --runtime recreate --dev /home/me/forgather-fork
 
 # Custom port + LAN exposure:
-PORT=8888 HOST_BIND=0.0.0.0 docker/runtime/run.sh
+./fgd --runtime server --server-port 8888 --bind 0.0.0.0 --tls-init
 
 # Versioned release image:
-IMAGE=ghcr.io/jdinalt/forgather:1.2.0 docker/runtime/run.sh
+./fgd --runtime server --image ghcr.io/jdinalt/forgather:1.3.0 --tls-init
 ```
 
 ### Persistent overrides
 
-Both `docker/run` and `docker/runtime/run.sh` source
-`$FORGATHER_DOCKER_CONFIG` (default
+`./fgd` sources `$FORGATHER_DOCKER_CONFIG` (default
 `$XDG_CONFIG_HOME/forgather/docker.env`, falling back to
-`~/.config/forgather/docker.env`) before applying defaults. The
-file is shell-sourced — use the `: "${VAR:=default}"` pattern so a
-command-line `VAR=... docker/run` still wins:
+`~/.config/forgather/docker.env`) before applying defaults, for both
+images. The file is shell-sourced and sets the defaults for the
+container options, using the variable names in the `docker.env`
+columns of the settings tables above. Options on the command line win
+over it (`--mount` adds to its mounts). Use the `: "${VAR:=default}"`
+pattern so a variable set in the environment also wins:
 
 ```bash
 # ~/.config/forgather/docker.env
@@ -351,22 +414,23 @@ command-line `VAR=... docker/run` still wins:
 # Runtime-image specific (silently ignored by the dev image):
 : "${HF_CACHE_HOST:=$HOME/.cache/huggingface}"
 : "${STATE_VOLUME:=$HOME/.config/forgather}"
+
+# Make the runtime image the default for ./fgd:
+# : "${FGD_IMAGE:=runtime}"
 ```
 
-The file is shared between both run scripts, so any var that's
-relevant to only one is silently ignored by the other. Override
-the path entirely with `FORGATHER_DOCKER_CONFIG=/path/to/file`.
+Any var that's relevant to only one image is silently ignored by the
+other. Override the path entirely with
+`FORGATHER_DOCKER_CONFIG=/path/to/file`.
 
-**When to use it.** Any time a flag set hits muscle-memory friction
-("I always need `EXTRA_MOUNTS=...`"). Persisting it removes the
-foot-gun of forgetting to pass it on `--recreate`. The
-`: "${VAR:=default}"` pattern keeps one-off overrides on the
-command line working as expected.
+**When to use it.** Any time an option hits muscle-memory friction
+("I always need `--mount /mnt/rust`"). Persisting it removes the
+foot-gun of forgetting to pass it on `./fgd recreate`.
 
 ### Equivalent raw `docker` commands
 
-The helper scripts are thin wrappers — drop straight to `docker`
-if you'd rather:
+`./fgd` is a thin layer over `docker` — drop straight to it if you'd
+rather:
 
 ```bash
 NAME=forgather-dev-$USER          # or 'forgather-server' for runtime
@@ -395,7 +459,7 @@ Topics that apply to both images.
 The two images take opposite approaches here. Pick whichever fits
 your deployment story.
 
-**Dev image — host operator baked in at build time.** `docker/build`
+**Dev image — host operator baked in at build time.** `./fgd build`
 reads `id -u` / `id -g` / `id -un` from the calling shell and passes
 them to `docker build` as the `USER_UID` / `USER_GID` / `USER_NAME`
 build args. The Dockerfile uses those to create the in-container user
@@ -415,7 +479,7 @@ image per operator on a shared host — the default tag is
 The runtime image is distributable, so it can't bake any single
 operator's UID in. It ships with a fixed in-container user (`forgather`,
 UID/GID 1000); at container start the entrypoint reads `PUID` / `PGID`
-env vars (forwarded automatically by `docker/runtime/run.sh` from
+env vars (forwarded automatically by `./fgd --runtime server` from
 `id -u` / `id -g`), `usermod`s the in-container **uid only** (see
 below), chowns the small in-image home, then drops privileges via
 `gosu` before exec'ing the server. One image, any operator.
@@ -449,8 +513,8 @@ strategy can fix it if needed.
 
 ### GPUs
 
-Both run scripts default to `--gpus all`. Override via the
-`GPUS` env var (see [CLI reference](#cli-reference)).
+Both run scripts default to `--gpus all`. Override with
+`--gpus` (see [CLI reference](#cli-reference)).
 The unified entrypoint runs a one-line `nvidia-smi` probe at
 container start: prints `nvidia-smi: driver=<ver>, N device(s)
 visible` on success, warns when `nvidia-smi` is missing or reports
@@ -461,10 +525,11 @@ immediately.
 ### Networking
 
 The dev image defaults to `--network host` (Linux only); the runtime
-image defaults to bridge with `-p ${HOST_BIND}:${PORT}:8765`. Both
-support flipping via `NETWORK=host` / `NETWORK=bridge`.
+image defaults to bridge, publishing the server on
+`--bind`:`--server-port` (default `127.0.0.1:8765`). Both switch with
+`--network host` / `--network bridge`.
 
-**For multi-node operation**, set `NETWORK=host` on both images.
+**For multi-node operation**, use `--network host` on both images.
 Forgather's cluster discovery uses mDNS, which depends on multicast
 that doesn't traverse Docker bridge networks. See
 [`docs/guides/multi-node-training.md`](../guides/multi-node-training.md)
@@ -485,14 +550,14 @@ images get there differently:
 
 To make the runtime image read/write the same on-disk state as the
 dev image (useful when iterating between the two), point the
-runtime's `STATE_VOLUME` at the host path:
+runtime's state volume at the host path:
 
 ```bash
-STATE_VOLUME=$HOME/.config/forgather docker/runtime/run.sh
+./fgd --runtime server --state-volume $HOME/.config/forgather
 ```
 
 To opt out of state persistence on the runtime image (ephemeral —
-fresh auth token on every recreate), set `STATE_VOLUME=` (empty).
+fresh auth token on every recreate), pass `--state-volume ''`.
 
 ### Container is long-lived
 
@@ -502,11 +567,11 @@ not stop the container, so `forgather server` (or any training job)
 started in one session keeps running. Re-attach from a new terminal
 to inspect or control it.
 
-When the container already exists, env-var overrides for
-`IMAGE` / `GPUS` / `NETWORK` / port / mount are **ignored on
-re-attach** — those bake at create time. Use `--recreate` to pick up
-changes after `docker/build` rebuilt the image (or the runtime's
-`docker/runtime/run.sh --recreate`).
+Container options (`--image`, `--gpus`, `--network`, ports, mounts)
+are fixed when the container is created; given for an existing
+container, `./fgd` warns and leaves it as it is. Use `./fgd recreate`
+(with the options) to change them, or to pick up an image that
+`./fgd build` rebuilt.
 
 ### Container init (zombie reaping)
 
@@ -531,8 +596,9 @@ for the full story.
 | ---- | ------- |
 | `Dockerfile` | Image definition |
 | `.dockerignore` | Build-context filter |
-| `docker/build` | Builds the image; passes host `id -u`/`id -g`/`id -un` as build args |
-| `docker/run` | Launches a long-lived container with `$HOME` bind-mounted |
+| `fgd` | Front-end for both images (`./fgd build`, `./fgd server`, ...) |
+| `docker/build` | Builds the image (`./fgd build`); passes host `id -u`/`id -g`/`id -un` as build args |
+| `docker/run` | Creates / attaches the long-lived container with `$HOME` bind-mounted (`./fgd up`, `./fgd shell`, ...) |
 | `docker/entrypoint.sh` | **Shared with runtime image** — `nvidia-smi` probe, editable-install when `FORGATHER_REPO` is set. The phase-1 PUID/PGID remap block is skipped on the dev image because the container starts as the host operator already. |
 | `docker/_lib.sh` | **Shared with runtime image** — common run-script scaffold |
 
@@ -583,9 +649,9 @@ enough cruft that a clean slate is faster than untangling it. In
 those cases:
 
 ```bash
-docker/build                  # incremental rebuild
-docker/build -- --no-cache    # full rebuild from scratch
-docker/run --recreate         # discard the old container, attach to the new image
+./fgd build                  # incremental rebuild
+./fgd build -- --no-cache    # full rebuild from scratch
+./fgd recreate               # discard the old container, create one from the new image
 ```
 
 ### Web UI bundle (build on the host)
@@ -601,7 +667,7 @@ the Forgather server:
 cd "$FORGATHER_REPO" && ./build-webui.sh
 ```
 
-`docker/build` runs `./build-webui.sh` automatically as a post-
+`./fgd build` runs `./build-webui.sh` automatically as a post-
 step against your host clone (`SKIP_WEBUI_BUILD=1` to skip when you
 plan to use Vite hot-reload via `npm run dev` instead).
 
@@ -619,7 +685,7 @@ sudo, ...), the dev image bakes in:
 Optional, opt-in at build time:
 
 - **Claude Code** (`@anthropic-ai/claude-code`) — pass `--claude`
-  to `docker/build` to install it globally via npm. Lands at
+  to `./fgd build` to install it globally via npm. Lands at
   `/usr/bin/claude`, world-executable so the in-container user can
   invoke it. Off by default; the average operator doesn't need it
   baked in.
@@ -632,14 +698,14 @@ Optional, opt-in at build time:
 
 ```bash
 # Build without Claude Code (default):
-docker/build
+./fgd build
 
 # Build with Claude Code baked in:
-docker/build --claude
+./fgd build --claude
 
 # Combine with a custom tag and docker passthrough:
-docker/build forgather-dev:claude --claude
-docker/build --claude -- --no-cache
+./fgd build forgather-dev:claude --claude
+./fgd build --claude -- --no-cache
 ```
 
 ### Cross-device symlinks
@@ -660,18 +726,18 @@ Bind-mount the underlying mountpoint at the same path so symlinks
 resolve identically:
 
 ```bash
-EXTRA_MOUNTS="-v /mnt/rust:/mnt/rust" docker/run --recreate
+./fgd recreate --mount /mnt/rust
 ```
 
-Use `--recreate` — mount config is fixed at container creation, not
-on `docker exec`.
+Use `./fgd recreate --mount ...` — mount config is fixed at container
+creation, not on `docker exec`.
 
 `run.sh` validates this at create-time:
 
 - **Fatal (exit 2)** if the forgather repo path itself resolves
   through a symlink to an uncovered location. Without a bind-mount
   Docker fails with a confusing `mkdir: file exists` OCI error;
-  bailing early gives a clear suggested `EXTRA_MOUNTS` line.
+  bailing early gives a suggested `./fgd recreate --mount` line.
 - **Warning** for any other `$HOME`-rooted symlink whose target is
   uncovered. Non-fatal — those only matter if you actually
   dereference them inside the container.
@@ -682,12 +748,14 @@ Use the dev image as a clean sandbox by building with `--no-cache`
 and bind-mounting a freshly cloned tree:
 
 ```bash
-docker/build forgather-dev:release-test -- --no-cache
+./fgd build forgather-dev:release-test -- --no-cache
 
 # In a clean directory:
 git clone https://github.com/jdinalt/forgather.git fresh-forgather
 cd fresh-forgather
-IMAGE=forgather-dev:release-test docker/run -- bash -lc \
+# A separate container, so your usual one is left alone:
+./fgd --name forgather-release-test up --image forgather-dev:release-test
+./fgd --name forgather-release-test exec bash -lc \
     "forgather ls -r && \
      cd examples/tutorials/tiny_llama && \
      forgather -t v2.yaml train"
@@ -709,7 +777,7 @@ a distribution**. The supported deployment model is:
 
 1. Develop in the dev image.
 2. Bake a commit and push it.
-3. `docker/runtime/build.sh` once.
+3. `./fgd --runtime build` once.
 4. Distribute the image (via registry push, `docker save`, etc.).
 5. Run identical copies on N nodes.
 
@@ -728,8 +796,9 @@ below is a debugging affordance, not the workflow.**
 | File | Purpose |
 | ---- | ------- |
 | `Dockerfile.runtime` | Image definition |
-| `docker/runtime/build.sh` | Builds the image |
-| `docker/runtime/run.sh` | Launches a server container, prints auth-token URL |
+| `fgd` | Front-end for both images (`./fgd --runtime build`, `./fgd --runtime server`, ...) |
+| `docker/runtime/build.sh` | Builds the image (`./fgd --runtime build`) |
+| `docker/runtime/run.sh` | Launches the server container, prints the auth-token URL (`./fgd --runtime server`, ...) |
 | `docker/entrypoint.sh` | **Shared with dev image** — `nvidia-smi` probe, PUID/PGID remap via `usermod`+`gosu` (only the runtime image takes this branch — the dev image starts as the host operator and skips it), and an editable-install branch that's a no-op when `FORGATHER_REPO` is unset |
 | `docker/_lib.sh` | **Shared with dev image** — common run-script scaffold |
 
@@ -743,10 +812,10 @@ in the publisher's working directory.
 
 ```bash
 # Pin a release tag:
-FORGATHER_GIT_REF=v1.0.0 docker/runtime/build.sh
+FORGATHER_GIT_REF=v1.0.0 ./fgd --runtime build
 
 # Iterate on an unmerged branch:
-FORGATHER_GIT_REF=feature/my-change docker/runtime/build.sh
+FORGATHER_GIT_REF=feature/my-change ./fgd --runtime build
 ```
 
 For air-gapped builds (offline CI, isolated lab):
@@ -759,55 +828,54 @@ docker build -t forgather:offline \
 
 `FORGATHER_SOURCE_DIR` (default empty) tells the Dockerfile to `cp`
 the source from inside the build context instead of running `git
-clone`. `docker/runtime/build.sh` does not currently thread this arg
+clone`. `./fgd --runtime build` does not currently thread this arg
 through; invoke `docker build` directly when needed.
 
 ### Volumes
 
-`docker/runtime/run.sh` is **conservative about exposing your host
+`./fgd --runtime server` is **conservative about exposing your host
 filesystem**. By default it mounts only one thing, and that thing is
 a docker-managed named volume — no host paths at all:
 
 | Source | Container | Purpose | Default? |
 | - | - | - | - |
 | `forgather-state` (named volume) | `/home/forgather/.config/forgather` | Server state (auth token, queue, GPU policy, ...) | ✓ enabled |
-| `$HF_CACHE_HOST` (host path) | `/home/forgather/.cache/huggingface` | Bind-mount, share HF cache with host install | opt-in |
-| `$EXTRA_MOUNTS` (free-form) | wherever you say | scratch, data, output dirs, ... | opt-in |
+| `--hf-cache` host path | `/home/forgather/.cache/huggingface` | Bind-mount, share HF cache with host install | opt-in |
+| `--mount` (repeatable) | wherever you say | scratch, data, output dirs, ... | opt-in |
 
 The state volume keeps the auth token across `docker rm`. Reset by
-`docker volume rm forgather-state`, or set `STATE_VOLUME=` (empty)
+`docker volume rm forgather-state`, or pass `--state-volume ''`
 to opt out entirely.
 
 ```bash
 # Share HF cache with host:
-HF_CACHE_HOST=$HOME/.cache/huggingface docker/runtime/run.sh
+./fgd --runtime server --hf-cache
 
 # Share state with the dev image (see "Persistent state" above):
-STATE_VOLUME=$HOME/.config/forgather docker/runtime/run.sh
+./fgd --runtime server --state-volume $HOME/.config/forgather
 ```
 
 ### Multi-node operation
 
-Two env vars compose the cluster CMD:
+Two options compose the cluster CMD:
 
 ```bash
 # Single-node (default — bridge with port forward):
-docker/runtime/run.sh
+./fgd --runtime server --tls-init
 
 # Cluster mode — mDNS multicast needs host networking:
-NETWORK=host CLUSTER=lab docker/runtime/run.sh
+./fgd --runtime server --network host --cluster lab --insecure
 
 # Cluster with explicit advertised address (useful inside a
 # container without --network host, or behind NAT):
-NETWORK=host CLUSTER=lab CLUSTER_ADDRESS=192.168.1.27 \
-    docker/runtime/run.sh
+./fgd --runtime server --network host --cluster lab --insecure \
+    --cluster-address 192.168.1.27
 ```
 
-`CLUSTER=<name>` causes the run script to append
-`--cluster <name>` to the server CMD. `CLUSTER_ADDRESS=<ip>`
-adds `--cluster-address <ip>`. The script warns loudly when
-`CLUSTER` is set without `NETWORK=host`, since bridge networking
-breaks mDNS discovery.
+`--cluster <name>` appends `--cluster <name>` to the server CMD;
+`--cluster-address <ip>` adds `--cluster-address <ip>`. `./fgd` warns
+loudly when `--cluster` is given without `--network host`, since
+bridge networking breaks mDNS discovery.
 
 For the broader multi-node setup (peer discovery, distributed-job
 launching, hang diagnosis), see
@@ -827,46 +895,41 @@ docker inspect --format '{{.State.Health.Status}}' forgather-server
 
 Orchestration layers (compose, swarm, k8s readiness probes) can use
 this to gate traffic or trigger restarts. Works the same under
-bridge networking and `NETWORK=host`.
+bridge networking and `--network host`.
 
 ### Diagnostic shell
 
 ```bash
-docker/runtime/run.sh --shell
+./fgd --runtime shell
 # or:
 docker exec -u forgather -ti forgather-server bash
 ```
 
 The diagnostic shell has the venv on `PATH`, so `forgather`,
 `python`, and the rest of the CLI work as expected. Useful for
-`forgather control list`, `forgather logs summary`, and ad-hoc
+`forgather job list`, `forgather logs summary`, and ad-hoc
 Python work.
 
-### `--dev`: testing fixes without rebuilding (debug only)
+### Testing fixes without rebuilding (`--dev`, debug only)
 
 The runtime image is intended to be **immutable and identical
 across a distribution** (see [Design philosophy](#design-philosophy-immutable-by-design)
 above). If you've found a bug in a deployed runtime image and want to
 test a fix without going through a full rebuild + redistribute cycle,
-`docker/runtime/run.sh` accepts a `--dev` flag (or `DEV=1` env var)
-that bind-mounts a host-side forgather clone over the image's baked-in
-`/opt/forgather/repo`. Because the image installs forgather editable
+create the container with `--dev`: it bind-mounts a host-side
+forgather clone over the image's baked-in `/opt/forgather/repo`. Because the image installs forgather editable
 from that path, host-side edits go live the next container restart.
 
 ```bash
-# Use the script's own repo root (works when you run from the
-# clone you want to test):
-docker/runtime/run.sh --dev --recreate
+# Use this clone (works when you run ./fgd from the clone you want
+# to test):
+./fgd --runtime recreate --dev
 
 # Or point at a specific clone:
-docker/runtime/run.sh --dev /home/me/forgather-fork --recreate
-
-# Equivalent via env var:
-DEV=1 docker/runtime/run.sh --recreate
-DEV=/home/me/forgather-fork docker/runtime/run.sh --recreate
+./fgd --runtime recreate --dev /home/me/forgather-fork
 ```
 
-The script prints a prominent multi-line WARNING when `--dev` is
+A prominent multi-line WARNING is printed when `--dev` is
 active so it's obvious in the operator's terminal that the container
 is off the golden path. **Please rebuild the image for production
 deployment; do not ship a runtime image that depends on a host-side
@@ -877,8 +940,8 @@ clone.**
 Tag and push as usual:
 
 ```bash
-docker tag forgather:latest ghcr.io/jdinalt/forgather:1.2.0
-docker push ghcr.io/jdinalt/forgather:1.2.0
+docker tag forgather:latest ghcr.io/jdinalt/forgather:1.3.0
+docker push ghcr.io/jdinalt/forgather:1.3.0
 ```
 
 Multi-arch builds (`linux/arm64`) are out of scope for this
@@ -905,7 +968,7 @@ inside the container against the bind-mounted repo).
 
 **Auth token rotates on every restart.**
 Runtime image: the token only persists if `~/.config/forgather/` is on a
-persistent volume. By default `docker/runtime/run.sh` mounts the
+persistent volume. By default `./fgd --runtime server` mounts the
 named volume `forgather-state`; if you `docker volume rm` that
 volume between runs, the token is regenerated. Dev image: token
 lives on the bind-mounted host home, so it persists across
@@ -913,36 +976,28 @@ container recreate.
 
 **Different host user wants to use the same image.**
 Only the **runtime image** supports this without a rebuild —
-`docker/runtime/run.sh` forwards `PUID=$(id -u)` and `PGID=$(id -g)`
+`./fgd --runtime server` forwards `PUID=$(id -u)` and `PGID=$(id -g)`
 automatically, and the in-image user is remapped at container start
 via `gosu`. The **dev image** bakes a single host operator's
 identity in at build time; a second user needs to run
-`docker/build` from their own account to produce their own image
+`./fgd build` from their own account to produce their own image
 (the default tag includes their username, so the two coexist).
 
 **Multi-node hang or "no peer discovery."**
-mDNS doesn't traverse Docker bridge networks. Set `NETWORK=host`
-on every node and recreate. Also check
+mDNS doesn't traverse Docker bridge networks. Use
+`./fgd --runtime recreate --network host` (plus your other options)
+on every node. Also check
 [`docs/guides/multi-node-training.md`](../guides/multi-node-training.md)
 for the full troubleshooting cookbook including faulthandler / SIGUSR1
 live-stack-dump.
 
-**Tensorboard fails on first start in a fresh image.**
-The image build applies a backport patch to fix
-TensorBoard ≤2.20's reliance on `pkg_resources` (removed by
-setuptools 82). The patch is at
-`docker/patches/fix_tensorboard_pkg_resources.py` and fails the
-build loudly if it's no longer needed (i.e. the installed
-tensorboard version contains the upstream fix); when that happens,
-remove the patch invocation from both Dockerfiles.
-
 ---
 
-## Consolidation
+## Script structure
 
-Recent refactor work collapsed several pieces of duplication between
-the two images while keeping them deliberately divergent on user
-identity:
+`./fgd` is the one interface to both images; it dispatches to the
+per-image scripts under `docker/`, which share code where the images
+agree and stay deliberately divergent on user identity:
 
 - `docker/_lib.sh` — shared shell library, sourced by both run
   scripts. `container_state`, `lib_ensure_running`, common
@@ -968,8 +1023,9 @@ What stays per-image:
 - `Dockerfile` vs `Dockerfile.runtime` — different sources of the
   forgather tree (bind-mount vs git clone), different default CMD,
   different webui handling.
-- The image-specific subcommands (`--recreate` on the dev image;
-  `--logs` / `--shell` / `--token` / `--dev` / `--recreate` on the
-  runtime image).
-- The runtime image's `HEALTHCHECK` and `--init` are on by default;
-  the dev image inherits `--init` from `docker/run`.
+- Server management: in the dev container `./fgd server` runs
+  `forgather server` as a background process next to the container's
+  `sleep infinity`; in the runtime container the server is the main
+  process, so `server` / `down` map to container start / stop.
+- The runtime image's `HEALTHCHECK` is on by default; both containers
+  run with `--init`.

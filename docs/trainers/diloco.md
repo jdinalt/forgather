@@ -1,17 +1,190 @@
-# DiLoCo: Distributed Local-SGD Training
+# DiLoCo: Distributed Low-Communication Training
 
-DiLoCo (Distributed Local SGD with Communication) enables distributed training
-across multiple heterogeneous machines on a standard LAN. Unlike DDP, which
-requires high-bandwidth interconnects (NVLink, InfiniBand), DiLoCo reduces
-communication by ~500x, making 1 Gig Ethernet practical for multi-machine
-training.
+DiLoCo (Distributed Low-Communication) is a **two-level optimization scheme**. An
+ordinary *inner* optimizer (e.g. AdamW) trains each worker locally for `H` steps
+(default 500), exactly as in non-distributed training; then, at the sync
+boundary, each worker's net weight change over those H steps — its
+**pseudo-gradient** — is averaged across workers and fed to an *outer* optimizer
+(SGD with Nesterov momentum, `lr=0.7`, `momentum=0.9`) on a parameter server,
+which produces the new global weights everyone adopts. Syncing every ~500 steps
+instead of every step is the whole idea: it is a general **low-communication**
+training method.
+
+There are two independent reasons to use it — and they are easy to conflate:
+
+- **Bandwidth / scaling.** Communicating ~500x less often makes data-parallel
+  training practical over slow or heterogeneous links (commodity Ethernet,
+  cross-host, WAN), where DDP/FSDP stall the GPUs all-reducing every step.
+- **Quality / generalization.** The outer step is a slow-momentum
+  (SlowMo / Lookahead) update that finds flatter minima, and on eval loss DiLoCo
+  can **overtake** an all-reduce-every-step baseline — how early depends on the
+  sync interval `H` (in the reference sweep, ~21% of a 1B run at `H=20`), not on
+  needing an enormous budget. The win holds even with a **single worker on one
+  GPU**, where it is a pure regularizer with no data parallelism at all. See
+  [When to use DiLoCo](#when-to-use-diloco) and the empirical
+  [sweep](../../examples/tiny_experiments/diloco/README.md#extended-sweep-budget-sync-interval-and-single-worker-local-sgd).
+
+> **Running DiLoCo from the CLI?** The canonical, end-to-end, verified
+> walkthrough is
+> [`examples/tiny_experiments/diloco/`](../../examples/tiny_experiments/diloco/README.md)
+> — start there for a guided run (build the model, start the servers, launch
+> workers, monitor, stop, resume). This page is the reference hub — concepts,
+> when to use it, how it works, and quick start; the protocol, every setting,
+> and the advanced modes the example doesn't cover live in the linked
+> [reference chapters](#diloco-documentation-map) below.
 
 The system supports two operating modes:
-- **Synchronous**: All workers must submit before the server applies the outer
-  optimizer. Simple and deterministic.
-- **Asynchronous**: Workers submit independently without waiting. Supports
-  heterogeneous hardware (different GPU types, different numbers of GPUs per
-  machine) with Delayed Nesterov (DN) momentum and Dynamic Local Updates (DyLU).
+- **Synchronous** (default): all workers must submit before the server applies
+  the outer optimizer. Simple and deterministic.
+- **Asynchronous** (`--async`): workers submit independently without waiting,
+  for heterogeneous fleets where fast workers shouldn't idle on slow ones;
+  Delayed Nesterov (DN) momentum and Dynamic Local Updates (DyLU) keep stale
+  updates from destabilizing training.
+
+## DiLoCo documentation map
+
+This page is the **conceptual + quick-start hub**: what DiLoCo is, when to use
+it, how it works, and how to run it through the Forgather server. The detailed
+CLI, backend, and programmatic/advanced reference lives in companion chapters
+so this page stays readable in one sitting.
+
+**Reference chapters (this directory):**
+
+| Chapter | What it covers |
+|---|---|
+| [CLI reference](diloco-cli.md) | Manual/low-level invocation, the server-coordinated workflow in depth, monitoring & control, network configuration |
+| [Sync backends](diloco-backends.md) | HTTP-star, shared-memory, and collective backends; group agreement; pipeline-parallel composition |
+| [Programmatic API & advanced modes](diloco-advanced.md) | Python API, server configuration, unified statistics, async mode, streaming/fragments, fault tolerance, HTTP API, Forgather integration, work-unit dispatch |
+
+**Deeper / related:**
+
+| Document | What it covers |
+|---|---|
+| [Architecture & Maintainer Guide](diloco-architecture.md) | Internals: wire protocol, server/worker classes, checkpoint + meta-init, threading model |
+| [Work-Unit Dispatch](../design/diloco-work-unit-dispatch.md) | How workers shard the training set via server-issued row ranges |
+| [Pipeline Groups](../design/diloco-pipeline-groups.md) | DiLoCo + pipeline parallel: per-rank workers and server-aware groups |
+| [Security Model](../design/diloco-security.md) | Auth, mTLS, the endpoint trust split, audit log |
+| Example — [`tiny_experiments/diloco`](../../examples/tiny_experiments/diloco/README.md) | Canonical end-to-end CLI walkthrough; DiLoCo vs DDP / PostLocalSGD sweep |
+| Example — [`tiny_experiments/diloco_lowprec`](../../examples/tiny_experiments/diloco_lowprec/README.md) | Low-precision wire transport (bf16 ± stochastic rounding) experiment sweep |
+| Example — [`tiny_experiments/diloco_features`](../../examples/tiny_experiments/diloco_features/README.md) | Reproduction study of streaming, async + Delayed Nesterov, and DyLU against synchronous DiLoCo, with practical recommendations |
+
+## When to use DiLoCo
+
+DiLoCo is a good fit when you want any of:
+
+- **Multi-node / slow-network scaling.** Training spans machines on commodity
+  Ethernet, different rooms/buildings, or a WAN — anywhere per-step all-reduce
+  would stall the GPUs on the network. DiLoCo syncs ~500x less often and keeps
+  them busy.
+- **A DDP alternative for better final quality.** The outer step is not just a
+  bandwidth tradeoff — it converges to a *better* optimum than an
+  all-reduce-every-step baseline. In the reference
+  [sweep](../../examples/tiny_experiments/diloco/README.md#extended-sweep-budget-sync-interval-and-single-worker-local-sgd),
+  2-worker DiLoCo at a quality-tuned `H=20` overtakes the 2-GPU DDP baseline on
+  eval loss at **~21% of a 1B-token run** (and finishes 2.887 vs 3.005); how
+  early the crossover comes is set by the sync interval `H`, not by needing a
+  huge budget (the bandwidth-frugal default `H=500` is the slowest to cross).
+- **Single-node / single-worker regularization.** Even one worker on one GPU,
+  no data parallelism, benefits: the outer SGD-with-Nesterov wrapped around the
+  inner trajectory is a SlowMo/Lookahead-style slow-weight update that finds
+  flatter minima and generalizes better. *"A DiLoCo-style outer step is worth
+  folding into ordinary single-node training, no parameter server required."*
+- **Heterogeneous fleets.** Workers of different speeds / GPU counts, via
+  asynchronous mode (Delayed Nesterov + DyLU), so fast workers don't idle on
+  slow ones.
+
+### Myths to ignore
+
+A reader who skims the bandwidth pitch tends to conclude DiLoCo is *only* for
+big models on slow multi-machine links — and, in particular, that you should
+**always prefer DDP on a single host with a fast, low-latency interconnect.**
+That is wrong, and it is contradicted by both Forgather's own
+[sweep](../../examples/tiny_experiments/diloco/README.md#extended-sweep-budget-sync-interval-and-single-worker-local-sgd)
+and the local-SGD literature ([References](#references)). None of the following
+is a contraindication:
+
+- **"Small models don't benefit."** False — the reference sweep uses a 34.4M
+  Llama and shows the full set of gains. Model size is not a barrier.
+- **"You need multiple machines / multiple GPUs."** False — a single worker on
+  a single GPU already wins on eval loss; the Lookahead/SlowMo effect needs no
+  data parallelism.
+- **"On a fast / single-host link, always prefer DDP."** False — this conflates
+  the two benefits. The *throughput* win needs a slow link to matter; the
+  *quality/generalization* win is **independent of link speed** and shows up on
+  one box with a fast bus, so single-host DiLoCo can still finish at a better
+  optimum. On throughput the picture depends on the backend: the HTTP
+  parameter-server path adds some per-sync overhead (the single-host reference
+  run measured ~310K vs ~360K tok/s, ~13%, though it syncs only 16 times), while
+  the **shared-memory / collective** backends average locally every `H` steps
+  instead of all-reducing every step, keeping single-host throughput close to
+  DDP. So on a single host the case for DDP is weak: comparable throughput
+  (shared-memory) and a better final optimum.
+- **"Don't use it with per-step gradient sync / a large learning rate."** There
+  is no such contraindication (it is confabulated). DiLoCo *replaces* per-step
+  sync by design; the literature's generalization edge actually wants a *small*
+  LR and a *long* run, not a large LR.
+
+### Honest tradeoffs
+
+- **Extra moving parts.** All paths run a parameter server alongside the workers
+  (cheap, CPU-only, but another process to operate). The HTTP path also moves the
+  sync tensors over the wire; the single-host **shared-memory / collective**
+  backends keep the tensor traffic on-host — shared-memory through an mmap region
+  the co-located server aggregates in place, collective through an all-reduce
+  among the workers — so only the lightweight coordination stays on HTTP.
+- **Token-budget caveat.** A worker runs the *full* schedule as if standalone —
+  it does not know it is one of N — so N workers process N× the intended tokens
+  unless you give **each worker `1/N` of the budget**.
+- **The crossover point is set by `H`, not just the budget.** It's tempting to
+  read the results as "DiLoCo only wins at the very end of a huge run," but
+  that's the **`H=500` default** talking — the bandwidth-frugal setting is the
+  *slowest* to cross (it doesn't pass the baseline within 1B tokens). Tighten the
+  sync interval and the crossover moves early: at `H=20`, 2-worker DiLoCo passes
+  DDP at ~21% of a 1B run and a single worker passes its baseline almost
+  immediately. The honest caveat is narrower than "short runs lose": at the
+  *shortest* budget (~1× Chinchilla, ~500M tokens) with the *default* `H=500`,
+  DiLoCo can finish behind (eval 3.343 vs ~3.15). If you want the quality win
+  sooner, run a shorter `H` rather than a longer budget.
+- **`H` trades bandwidth for convergence.** This is the same dial from the other
+  side: smaller `H` (more frequent sync) converges better but communicates
+  proportionally more (H=20 syncs 25× more than H=500); larger `H` is
+  bandwidth-frugal but drifts more and crosses later. Tune it to your
+  interconnect — a fast/single-host bus can afford a short `H` and the early
+  crossover; a slow link wants a larger `H` and accepts a later one.
+
+## Quick Start (recommended): through the Forgather server
+
+The recommended way to run DiLoCo is through the **Forgather server**, which
+schedules the parameter server and workers as managed jobs, captures their logs,
+provisions auth tokens and TLS, and lets workers auto-discover the dataset
+server — so you don't wire up discovery, tokens, or certificates by hand. For a
+verified, end-to-end walkthrough (build the model, start the servers, launch
+workers, monitor, stop, resume) follow the canonical CLI example:
+[`examples/tiny_experiments/diloco/`](../../examples/tiny_experiments/diloco/README.md).
+
+The short version, with a `forgather server` already running:
+
+```bash
+# 1. Start the parameter server (CPU-only) as a scheduled job, seeded from a
+#    model you built first (see the example's "Construct the Model" step).
+forgather diloco server --output-dir path/to/model --num-workers 2 -H 0.0.0.0
+
+# 2. Launch N workers in one command — each a scheduled training job. The single
+#    running server is auto-picked and --dataset defaults to cluster routing in
+#    cluster mode when a dataset server exists (the in-process loader
+#    otherwise), so neither needs naming.
+forgather submit --diloco --diloco-worker-count 2
+
+# 3. Monitor, then stop cleanly (save every worker, checkpoint the server).
+forgather diloco status --queues --watch
+forgather diloco shutdown
+```
+
+Full flag detail and the discovery / locality rules are in the
+[CLI reference](diloco-cli.md#running-through-the-forgather-server-detailed-reference).
+The lower-level foreground path — starting each process by hand — is under
+[Manual / low-level invocation](diloco-cli.md#manual--low-level-invocation-development--debugging),
+useful for development, debugging, or when no Forgather server is available.
 
 ## How It Works
 
@@ -69,14 +242,18 @@ The server applies each worker's pseudo-gradients as they arrive. To mitigate
 the momentum amplification problem caused by stale gradients, the server
 supports **Delayed Nesterov (DN)** momentum and **Dynamic Local Updates (DyLU)**.
 
-See [Async Mode](#async-mode) for configuration details.
+See [Async Mode](diloco-advanced.md#async-mode) for configuration details.
 
 ### Bandwidth Efficiency
 
-Pseudo-gradients are optionally cast to bfloat16 before transmission, halving
-bandwidth with minimal quality impact. With `sync_every=500`, a 1B parameter
-model transfers ~2 GB every 500 training steps, achieving >97% compute
-utilization on 1 Gig Ethernet.
+Each sync round moves the full model twice: workers send their **pseudo-gradient**
+up to the server (upload), and the server sends the new averaged **parameters**
+back down (download). Either leg can be transported in bfloat16 — halving that
+leg's bandwidth — and the fp32→bf16 cast can use **stochastic rounding (SR)** to
+remain unbiased in expectation. This is governed by four server-authoritative
+knobs (see [Wire precision](#wire-precision)); by default the upload is bf16 and
+the download is fp32. With `sync_every=500`, a 1B parameter model transfers ~2 GB
+every 500 training steps, achieving >97% compute utilization on 1 Gig Ethernet.
 
 | Model Size | BF16 Size | Transfer Time (1 Gbps) | H=500 steps @ 1s/step | Utilization |
 |------------|-----------|------------------------|----------------------|-------------|
@@ -84,743 +261,96 @@ utilization on 1 Gig Ethernet.
 | 1B         | 2 GB      | 16s                    | 500s compute         | 97%         |
 | 7B         | 14 GB     | 112s                   | 500s compute         | 82%         |
 
-## Quick Start
-
-### 1. Start the Server
-
-The server is a standalone process that holds global model parameters. Start it
-on any reachable machine (it does not need a GPU):
-
-```bash
-# Synchronous mode (default)
-forgather diloco server \
-    -o path/to/model \
-    -n 2 \
-    --port 8512
-
-# Asynchronous mode (for heterogeneous hardware)
-forgather diloco server \
-    -o path/to/model \
-    -n 3 \
-    --async \
-    --dn-buffer-size 3 \
-    --dylu \
-    --dylu-base-sync-every 500
-```
-
-Server arguments:
-- `-o`: Path to a model/output directory
-- `-n`: Number of expected workers
-- `--port`: Server port (default: 8512)
-- `--async`: Enable asynchronous mode
-- `--dn-buffer-size N`: Delayed Nesterov buffer size (async only, default: 0 = disabled)
-- `--dylu`: Enable Dynamic Local Updates (async only)
-- `--dylu-base-sync-every N`: Base sync interval for the fastest worker (default: 500)
-- `--from-checkpoint FROM_CHECKPOINT`: Load model from specified checkpoint path. Overrides loading from newest.
-
-```bash
-# Load a specific checkpoint and save checkpoints to specified directory.
-forgather diloco server -o path/to/output --from-checkpoint output_models/my_model/checkpoint-1000 -n 2
-```
-
-### 2. Start Workers
-
-On each machine, launch a worker that wraps the normal training command:
-
-```bash
-# sync mode
-forgather diloco worker \
-    --sync-every 500 \
-    -p my_project -t train.yaml \
-    train --num-shards 2 --shard-index 0 -d 0
-
-# with DyLU - server adjusts sync frequency dynamically
-forgather diloco worker \
-    --server 192.168.1.100:8512 \
-    --sync-every 500 \
-    --dylu \
-    --heartbeat-interval 30 \
-    -p my_project -t train.yaml \
-    train --num-shards 2 --shard-index 1 -d 1
-```
-
-Worker arguments:
-- `--server`: Server address as `host:port`
-- `--sync-every`: Local steps between syncs (default: 500)
-- `--worker-id`: Optional unique ID (auto-generated if omitted)
-- `--no-bf16`: Send full-precision pseudo-gradients instead of bfloat16
-- `--dylu`: Enable dynamic sync frequency adjustment from server
-- `--heartbeat-interval`: Seconds between heartbeats for speed reporting (default: 30)
-- `--num-shards`: Number of shards to split the dataset into
-- `--shard-index`: Which shard to train on
-- `-d`: CUDA visible devices
-
-### 3. Monitor
-
-```bash
-watch -n 1 forgather diloco status --server localhost:8512
-```
-
-Shows sync round, registered workers, their hostnames, training speeds, and
-pending sync submissions. In async mode, also shows total submissions, DN buffer
-status, and DyLU configuration.
-
-## Programmatic API
-
-The DiLoCo system can also be used directly in Python, independent of the CLI.
-
-### DiLoCoWorker
-
-The worker is a composable wrapper that hooks into any optimizer via
-`register_step_post_hook`. It works as a context manager:
-
-```python
-import torch
-from forgather.ml.diloco import DiLoCoWorker
-
-model = MyModel()
-optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
-
-with DiLoCoWorker(
-    model=model,
-    optimizer=optimizer,
-    server_addr="192.168.1.100:8512",
-    sync_every=500,
-    bf16_comm=True,
-) as diloco:
-    # Train normally - DiLoCo syncs happen automatically every 500 optimizer steps
-    for batch in dataloader:
-        loss = model(batch).loss
-        loss.backward()
-        optimizer.step()
-        optimizer.zero_grad()
-
-    # Access sync metrics
-    print(diloco.sync_metrics)
-```
-
-Key parameters:
-- `model`: The model being trained
-- `optimizer`: The inner optimizer (any `torch.optim.Optimizer`)
-- `server_addr`: Server address as `"host:port"`
-- `sync_every`: Steps between syncs (H in the DiLoCo paper)
-- `bf16_comm`: Cast pseudo-gradients to bfloat16 (default: True)
-- `worker_id`: Unique ID (auto-generated if None)
-- `dylu`: Enable dynamic sync frequency adjustment (default: False)
-- `heartbeat_interval`: Seconds between heartbeats for DyLU (default: 30)
-
-### DiLoCoServer
-
-```python
-from forgather.ml.diloco import DiLoCoServer
-
-# Synchronous server (default)
-server = DiLoCoServer(
-    "path/to/model",
-    num_workers=3,
-    port=8512,
-    outer_optimizer_factory=lambda p: torch.optim.SGD(p, lr=0.7, momentum=0.9, nesterov=True),
-)
-server.run()
-
-# Asynchronous server with DN momentum and DyLU
-server = DiLoCoServer(
-    "path/to/model",
-    num_workers=3,
-    port=8512,
-    async_mode=True,
-    dn_buffer_size=3,
-    dylu_enabled=True,
-    dylu_base_sync_every=500,
-)
-server.run()
-
-# Or start in background
-server.start()
-# ... do other things ...
-server.stop()
-```
-
-### DiLoCoClient
-
-Low-level client for direct server communication:
-
-```python
-from forgather.ml.diloco import DiLoCoClient
-
-client = DiLoCoClient("192.168.1.100:8512")
-
-# Register and get initial params
-params = client.register("my_worker", {"hostname": "machine-a"})
-
-# Submit pseudo-gradients (blocks until all workers sync)
-new_params = client.submit_pseudogradients("my_worker", pseudograds)
-
-# Other operations
-status = client.get_status()
-client.heartbeat("my_worker", steps_per_second=3.5)
-client.deregister("my_worker")
-```
-
-## Server Configuration
-
-### Outer Optimizer
-
-The default outer optimizer is SGD with Nesterov momentum (lr=0.7, momentum=0.9),
-following the DiLoCo paper. You can customize it via CLI flags or the factory
-function:
-
-```bash
-# CLI
-forgather diloco server -o path/to/model -n 2 --outer-lr 0.5 --outer-momentum 0.95
-
-# Or disable Nesterov
-forgather diloco server -o path/to/model -n 2 --no-nesterov
-```
-
-Any `torch.optim.Optimizer` can be used as the outer optimizer via the
-programmatic API. The server wraps global parameters as `nn.Parameter` objects,
-so standard optimizers work directly.
-
-### Server State Persistence
-
-The server can periodically save its state (global params + outer optimizer
-state) for crash recovery:
-
-```bash
-forgather diloco server -o path/to/model -n 2 --save-every 10
-```
-
-To resume a server from saved state:
-
-```bash
-forgather diloco server -o path/to/model -n 2
-```
-
-To resume from a specific checkpoint:
-
-```bash
-forgather diloco server -o ./model -n 2 --from-checkpoint ./model/checkpoints/checkpoint-25
-```
-
-## Async Mode
-
-Asynchronous mode removes the synchronization barrier, allowing workers to
-submit pseudo-gradients and receive updated parameters independently. This is
-the recommended mode for heterogeneous clusters where machines have different
-training speeds.
-
-### Delayed Nesterov (DN) Momentum
-
-In standard (synchronous) DiLoCo, the outer optimizer uses SGD with Nesterov
-momentum. In async mode, applying momentum on every single worker submission can
-amplify stale gradients, leading to training instability.
-
-**Delayed Nesterov** addresses this by buffering pseudo-gradient submissions.
-Between buffered steps, the server applies simple gradient descent (no momentum):
-
-```
-param -= lr * grad
-```
-
-When the buffer fills (every `dn_buffer_size` submissions), the server averages
-the buffered gradients and applies a full outer optimizer step with momentum.
-
-This prevents momentum from tracking the direction of stale individual worker
-updates while still benefiting from momentum's acceleration over longer windows.
-
-```bash
-# Buffer 3 submissions, then apply momentum
-forgather diloco server -o ./model -n 3 --async --dn-buffer-size 3
-```
-
-When `dn_buffer_size=0` (the default), the outer optimizer with momentum is
-applied on every submission, which is appropriate when staleness is low.
-
-### Dynamic Local Updates (DyLU)
-
-When workers have different hardware (e.g., 4x RTX 3090 vs 1x RTX 4090), they
-train at different speeds. Without adjustment, the faster worker submits far more
-updates, potentially biasing the global model.
-
-**DyLU** adapts each worker's sync frequency proportional to its relative speed:
-
-```
-H_w = floor((v_w / v_max) * H_base)
-```
-
-Where `v_w` is the worker's training speed (steps/second), `v_max` is the
-fastest worker's speed, and `H_base` is the base sync interval. This ensures
-faster workers do more local steps between syncs, so all workers contribute
-updates at approximately the same wall-clock rate.
-
-DyLU requires:
-1. **Server**: `--dylu` flag and `--dylu-base-sync-every` (default: 500)
-2. **Workers**: `--dylu` flag and `--heartbeat-interval` (default: 30s)
-
-Workers periodically report their training speed via heartbeats. The server
-computes the recommended sync interval and returns it in the heartbeat response.
-Workers adjust their `sync_every` dynamically.
-
-```bash
-# Server with DyLU
-forgather diloco server -o ./model -n 3 --async --dylu --dylu-base-sync-every 500
-
-# Worker with DyLU enabled
-forgather diloco worker --server host:8512 --sync-every 500 --dylu -- train
-```
-
-### Staleness Tracking
-
-In async mode, the server tracks **staleness** for each worker submission: the
-number of server-side updates that have occurred since the worker last synced.
-High staleness means the worker's pseudo-gradients are computed against an
-outdated reference, which can reduce training efficiency. Staleness is logged
-on each submission and visible in the status endpoint for monitoring.
-
-## Streaming DiLoCo (Fragment Sync)
-
-Streaming DiLoCo splits the model into N **fragments** and staggers their
-synchronization. Instead of one large transfer every H steps, each fragment
-syncs every H/N steps, with communication happening in a background thread
-while training continues on the remaining fragments.
-
-### How It Works
-
-```
-sync_every=600, num_fragments=3 -> fragment interval = 200 steps
-
-Step 1-200:   Training
-Step 200:     Submit fragment 0 in background thread
-Step 201-400: Training continues (fragment 0 transfer in background)
-Step 400:     Apply fragment 0 result, submit fragment 1
-Step 401-600: Training continues (fragment 1 transfer in background)
-Step 600:     Apply fragment 1 result, submit fragment 2, reset counter
-Step 1-200:   Training continues (fragment 2 transfer in background)
-...
-```
-
-The total data transferred per `sync_every` steps is the same as standard mode
-(full model), but latency is hidden behind computation. With enough fragments,
-communication becomes fully overlapped.
-
-### Bandwidth Analysis (Streaming)
-
-| Model Size | Fragments | Fragment Size | Transfer Time | Compute Window | Hidden? |
-|------------|-----------|---------------|---------------|----------------|---------|
-| 150M       | 3         | 100 MB        | 0.8s          | 167s           | Yes     |
-| 1B         | 7         | 286 MB        | 2.3s          | 71s            | Yes     |
-| 7B         | 7         | 2 GB          | 16s           | 71s            | Yes     |
-
-### CLI Usage
-
-```bash
-# Worker with 4 streaming fragments
-forgather diloco worker \
-    --server 192.168.1.100:8512 \
-    --sync-every 500 \
-    --num-fragments 4 \
-    -p my_project -t train.yaml \
-    train
-```
-
-### Programmatic Usage
-
-```python
-from forgather.ml.diloco import DiLoCoWorker
-
-with DiLoCoWorker(
-    model=model,
-    optimizer=optimizer,
-    server_addr="192.168.1.100:8512",
-    sync_every=500,
-    num_fragments=4,       # Split model into 4 fragments
-) as diloco:
-    trainer.train()        # Fragment syncs happen in background
-```
-
-### FragmentManager
-
-The `FragmentManager` handles parameter-to-fragment assignment:
-
-```python
-from forgather.ml.diloco import FragmentManager
-
-fm = FragmentManager(model, num_fragments=4)
-
-# Query fragment contents
-print(fm.fragments[0])           # List of param names in fragment 0
-print(fm.param_to_fragment)      # Dict: param_name -> fragment_id
-
-# Check sync schedule
-frag_id = fm.get_fragment_schedule(local_step=200, sync_every=800)
-```
-
-Parameters are split into contiguous groups by default, which naturally aligns
-with pipeline stages where adjacent layers are on the same rank.
-
-### Design Notes
-
-- When `num_fragments=1` (default), the standard non-streaming path is used.
-  No background threads, no fragment overhead.
-- At most one fragment is in-flight at a time. Before submitting the next
-  fragment, the previous one's result is applied.
-- `force_sync()` always does a full-model sync regardless of fragment mode.
-- The server's outer optimizer handles partial pseudo-gradient submissions by
-  only setting `.grad` on the fragment's parameters. PyTorch optimizers skip
-  parameters with `None` grad, so momentum buffers for other fragments remain
-  untouched.
-
-## Fault Tolerance
-
-The DiLoCo system includes fault tolerance features to handle worker failures,
-dynamic membership changes, and server restarts.
-
-### Health Monitoring
-
-The server runs a background **HealthMonitor** thread that periodically checks
-worker heartbeat timestamps. Workers that haven't sent a heartbeat within the
-`heartbeat_timeout` window are considered dead and automatically evicted.
-
-```bash
-# Server with health monitoring (default: 120s timeout)
-forgather diloco server -o ./model -n 3 --heartbeat-timeout 120
-
-# Disable health monitoring
-forgather diloco server -o ./model -n 3 --heartbeat-timeout 0
-
-# Require at least 2 workers to proceed
-forgather diloco server -o ./model -n 3 --min-workers 2
-```
-
-Workers send heartbeats automatically (default: every 30 seconds). This is
-independent of DyLU -- heartbeats are always active unless explicitly disabled
-with `--heartbeat-interval 0`.
-
-### Worker Death and Barrier Release
-
-When a worker dies (heartbeat timeout or explicit deregistration):
-
-1. The worker is removed from the registry
-2. `num_workers` is decremented (but never below `min_workers`)
-3. Any pending pseudo-gradient submissions from the dead worker are removed
-4. The sync barrier is re-evaluated -- if the remaining workers have all
-   submitted, the barrier releases and training continues
-
-This prevents a dead worker from blocking all other workers indefinitely in
-synchronous mode.
-
-### Dynamic Worker Joining
-
-New workers can join an active training run at any time:
-
-1. The new worker registers with the server and receives the current global
-   parameters
-2. It begins training from the latest global state
-3. `num_workers` is automatically increased if more workers than initially
-   expected are registered
-4. The new worker is not expected to submit for the current sync round --
-   it participates starting from the next round
-
-This enables elastic scaling: start with a few workers and add more as machines
-become available.
-
-### Worker Reconnection
-
-Workers automatically retry sync operations on connection failure:
-
-```python
-# Worker with retry configuration
-with DiLoCoWorker(
-    model=model,
-    optimizer=optimizer,
-    server_addr="host:8512",
-    sync_every=500,
-    max_sync_retries=3,     # Retry sync up to 3 times on failure
-) as diloco:
-    trainer.train()
-```
-
-On connection failure, the worker:
-1. Waits with exponential backoff
-2. Re-registers with the server (getting fresh global params)
-3. Recomputes pseudo-gradients against the new global state
-4. Retries the sync submission
-
-If all retries fail, the sync is skipped and training continues. This handles
-transient network failures and server restarts gracefully.
-
-### Server Restart Recovery
-
-The server's `save_state` / `load_state` mechanism (see
-[Server State Persistence](#server-state-persistence)) enables recovery from
-server crashes. After restart:
-
-1. The server loads the latest saved state from `output_dir` (or from `--from-checkpoint` if specified)
-2. Workers detect the connection failure and enter their retry loop
-3. Workers re-register and receive the saved global parameters
-4. Training continues from the last saved checkpoint
-
-### Monitoring Fault Tolerance
-
-The status endpoint includes fault tolerance fields:
-
-```bash
-forgather diloco status --server host:8512
-```
-
-Shows `heartbeat_timeout`, `min_workers`, and `total_worker_deaths` (if any
-workers have been evicted).
-
-## How Pseudo-Gradients Work
-
-The pseudo-gradient computation follows the TorchFt approach:
-
-1. When a worker registers or completes a sync round, it saves a CPU snapshot
-   of the model parameters (`_save_global_params_snapshot`)
-2. The worker trains normally on GPU for `sync_every` steps
-3. At sync time, the worker computes: `pseudo_grad = snapshot_cpu - model_params.cpu()`
-4. The pseudo-gradient is optionally cast to bfloat16 and sent to the server
-5. The server averages pseudo-gradients from all workers and applies the outer
-   optimizer: `global_params -= lr * avg_pseudo_grad` (with momentum)
-
-This design keeps the CPU snapshot in host memory without interfering with GPU
-training, and the delta computation is done on CPU to avoid disrupting the
-training computation graph.
-
-## HTTP API Reference
-
-The server exposes these HTTP endpoints:
-
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| POST | `/register` | Worker registration; returns global params |
-| POST | `/submit_pseudograd` | Submit full-model pseudo-gradients; returns updated params |
-| POST | `/submit_fragment_pseudograd` | Submit fragment pseudo-gradients; returns updated fragment params |
-| GET | `/global_params` | Fetch current global parameters |
-| POST | `/heartbeat` | Worker heartbeat with training speed; returns DyLU recommendation if enabled |
-| POST | `/deregister` | Worker departure |
-| GET | `/status` | Server status (mode, workers, sync round, fragment/async fields) |
-| GET | `/dashboard` | Web dashboard UI (HTML page) |
-| POST | `/control/{action}` | Control endpoints: `save_state`, `kick_worker`, `update_optimizer`, `update_num_workers`, `shutdown` |
-
-Tensor data is serialized using `torch.save` to `BytesIO` and sent as
-`application/octet-stream`. The pseudo-gradient submission uses a
-length-prefixed JSON header followed by the tensor payload.
-
-The `/status` endpoint returns additional fields in async mode:
-- `mode`: `"sync"` or `"async"`
-- `total_submissions`: Total pseudo-gradient submissions received
-- `dn_buffer_size`: Configured DN buffer size
-- `dn_buffered`: Current number of buffered submissions
-- `dylu_enabled`: Whether DyLU is active
-- `dylu_base_sync_every`: Base sync interval for DyLU
-
-## Forgather Integration
-
-The `DiLoCoCallback` integrates DiLoCo with the Forgather trainer ecosystem.
-It manages the `DiLoCoWorker` lifecycle automatically and integrates with the
-checkpoint system via the `Stateful` protocol.
-
-### Callback Usage
-
-Add `DiLoCoCallback` to your trainer's callback list. When `server_addr` is
-empty (and `DILOCO_SERVER` is unset), the callback is a no-op, so the same
-configuration works for both DiLoCo and standalone training.
-
-```python
-from forgather.ml.trainer.callbacks import DiLoCoCallback
-
-# Explicit configuration
-callback = DiLoCoCallback(
-    server_addr="192.168.1.100:8512",
-    sync_every=500,
-    bf16_comm=True,
-    num_fragments=1,
-)
-
-# Or rely on environment variables (set by `forgather diloco worker`)
-callback = DiLoCoCallback()
-
-trainer = Trainer(
-    model=model,
-    args=args,
-    train_dataset=train_dataset,
-    callbacks=[callback],
-)
-trainer.train()
-```
-
-All constructor parameters fall back to `DILOCO_*` environment variables:
-
-| Parameter | Env Var | Default |
-|-----------|---------|---------|
-| `server_addr` | `DILOCO_SERVER` | `""` (no-op) |
-| `sync_every` | `DILOCO_SYNC_EVERY` | `500` |
-| `worker_id` | `DILOCO_WORKER_ID` | auto-generated |
-| `bf16_comm` | `DILOCO_BF16_COMM` | `True` |
-| `dylu` | `DILOCO_DYLU` | `False` |
-| `heartbeat_interval` | `DILOCO_HEARTBEAT_INTERVAL` | `30.0` |
-| `num_fragments` | `DILOCO_NUM_FRAGMENTS` | `1` |
-
-### Configuration Template
-
-Include the DiLoCo callback template to add DiLoCo support to any project:
-
-```yaml
--- extends 'callbacks/diloco.yaml'
-```
-
-Or add the callback directly in your project template:
-
-```yaml
-[callback_list]
-    == super()
-    diloco_callback: !singleton:forgather.ml.trainer.callbacks:DiLoCoCallback
-        server_addr: {{ diloco_server | default(None) }}
-        sync_every: {{ diloco_sync_every | default(None) }}
-        num_fragments: {{ diloco_num_fragments | default(None) }}
-```
-
-See `examples/tiny_experiments/diloco/` for a complete working example.
-
-### Checkpoint Behavior
-
-The `DiLoCoCallback` implements the `Stateful` protocol, so the checkpoint
-manager automatically saves and restores its state:
-
-- **Saved**: sync_count, local_step, sync_every, worker_id, total_sync_time,
-  retry/reconnection counters, DyLU adjustments, fragment sync count
-- **Not saved**: global_params snapshot (the server provides fresh params when
-  the worker re-registers on resume)
-
-On checkpoint resume, the callback's `load_state_dict` is called during
-`_prepare()` (before the worker exists). The state is deferred and applied
-in `on_train_begin` after the worker is created and registered with the server.
-
-## Dashboard
-
-The DiLoCo server includes a built-in web dashboard for real-time monitoring and
-control. Navigate to the server's address in a browser to access it.
-
-### Accessing the Dashboard
-
-When the server starts, it logs the dashboard URL:
-
-```
-Dashboard: http://localhost:8512/dashboard
-```
-
-Open this URL in any browser. The root
-URL (`/`) also serves the dashboard.
-
-### Dashboard Panels
-
-The dashboard has four sections:
-
-1. **Header**: Server mode (sync/async), sync round counter, uptime, model size,
-   and a configurable refresh interval (1s to 30s).
-
-2. **Worker Table**: Shows all connected workers with their ID, hostname, sync
-   round, training speed (steps/s), last heartbeat (as relative time), and a
-   health indicator (green/yellow/red based on heartbeat recency). Each row has
-   a "Kick" button to evict a worker.
-
-3. **Server Metrics**: Outer optimizer hyperparameters (LR, momentum), pending
-   submission progress, DN buffer status (async mode), DyLU status, worker
-   death count, and fragment submission count.
-
-4. **Control Panel**: Interactive controls for:
-   - **Save State**: Save a checkpoint on demand (disabled if no `--save-dir`)
-   - **Optimizer**: Adjust outer LR and momentum in real time
-   - **Workers**: Change the expected worker count
-   - **Shutdown**: Gracefully stop the server (with confirmation dialog)
-
-### Control Endpoints
-
-The dashboard uses these HTTP endpoints, which can also be called directly:
-
-| Endpoint | Body | Action |
-|----------|------|--------|
-| `POST /control/save_state` | `{}` | Save server state to disk |
-| `POST /control/kick_worker` | `{"worker_id": "..."}` | Evict a worker |
-| `POST /control/update_optimizer` | `{"lr": 0.5, "momentum": 0.8}` | Update optimizer hyperparameters |
-| `POST /control/update_num_workers` | `{"num_workers": 4}` | Change expected worker count |
-| `POST /control/shutdown` | `{}` | Save state (if configured) and stop |
-
-All endpoints return `{"status": "ok", ...}` on success or `{"error": "..."}` on
-failure.
-
-### Disabling the Dashboard
-
-The dashboard is enabled by default. To disable it:
-
-```bash
-forgather diloco server -o ./model -n 2 --no-dashboard
-```
-
-Or in the programmatic API:
-
-```python
-server = DiLoCoServer("path/to/model", num_workers=2, dashboard_enabled=False)
-```
-
-When disabled, `GET /dashboard` returns a 404 response.
-
-### Security Note
-
-The dashboard has no authentication. It provides full control over the training
-run, including the ability to shut down the server or modify optimizer
-hyperparameters. Only expose the server on trusted networks. Do not expose the
-server port to the public internet without additional access controls (e.g., a
-reverse proxy with authentication).
-
-## Network Configuration
-
-By default, the server binds to `127.0.0.1` (localhost only). This is the safest
-configuration when workers run on the same machine.
-
-### Remote Workers via SSH Port Forwarding
-
-For remote workers, the recommended approach is SSH port forwarding. This avoids
-exposing the server on all interfaces and provides encrypted communication:
-
-```bash
-# On each remote worker machine, forward the server port:
-ssh -L 8512:localhost:8512 server-machine
-
-# Then start the worker pointing to localhost:
-forgather diloco worker --server localhost:8512 ...
-```
-
-The `-L 8512:localhost:8512` flag forwards the worker's local port 8512 to port
-8512 on the server machine. The worker connects to `localhost:8512` as if the
-server were local.
-
-For persistent tunnels (e.g., in tmux), add `-N` to keep the SSH connection
-open without a shell:
-
-```bash
-ssh -N -L 8512:localhost:8512 server-machine &
-```
-
-### Binding to All Interfaces
-
-If SSH tunneling is impractical (e.g., trusted LAN with many workers), you can
-bind to all interfaces:
-
-```bash
-forgather diloco server -o ./model -n 4 --host 0.0.0.0
-```
-
-**Warning**: This exposes the server (including the dashboard with full control
-capabilities) to any machine on the network. Only use this on trusted networks
-with appropriate firewall rules.
+### Wire precision
+
+Both transport legs are controlled by four **server-authoritative** knobs (set on
+`forgather diloco server`; every worker adopts them from `/info` at registration,
+so the whole group shares one wire format). The defaults reproduce the historical
+behavior — bf16 upload, fp32 download.
+
+| Knob | Server flag | Default | Effect |
+|---|---|---|---|
+| `upload_dtype` | `--upload-dtype {fp32,bf16}` | `bf16` | worker→server pseudo-gradient dtype |
+| `upload_sr` | `--upload-sr` | off | stochastic-round the fp32→bf16 upload cast |
+| `download_dtype` | `--download-dtype {fp32,bf16}` | `fp32` | server→worker averaged-params dtype (`bf16` halves the return leg) |
+| `download_sr` | `--download-sr` | off | stochastic-round the fp32→bf16 download cast |
+
+`--no-bf16` is a deprecated alias for `--upload-dtype fp32`. **Stochastic
+rounding** (SR) routes the narrowing cast through the same
+`fp32_to_bf16_stochastic_round` the bf16 optimizers use, keeping it unbiased in
+expectation so sub-ULP signal survives across many rounds (it only applies to an
+fp32→bf16 cast; it is a no-op when the source is already bf16).
+
+**Lineage.** Low-precision communication of the **upload** leg (the
+pseudo-gradient / outer gradient) is established prior art: *OpenDiLoCo* first
+all-reduced it in FP16 "without noticeable performance hit," and *Streaming
+DiLoCo* swept the outer-gradient precision through **bf16/fp8/fp4** with "no sign
+of performance regression … even at the billion scale." Both compress only the
+upload. The **download** leg — broadcasting the *averaged parameters* back in
+bf16 — is not covered by that work; the
+[`diloco_lowprec`](../../examples/tiny_experiments/diloco_lowprec/README.md)
+experiment finds bf16 download (± SR) essentially lossless on a small Llama at
+~1B tokens. See [References](#references).
+
+### Bulk transport
+
+How the bulk legs (pseudo-gradients up, averaged weights down) are serialized and
+moved is independent of the wire precision above, and likewise server-authoritative
+(advertised via `/info`, adopted by every worker).
+
+| Knob | Server flag | Default | Effect |
+|---|---|---|---|
+| wire codec | `--wire-format {pickle,safetensors}` | `pickle` | `safetensors` drops pickle for an explicit typed, zero-copy frame; same format as on-disk checkpoints |
+| transport | `--grpc` | off (HTTP) | serve the bulk legs over a streaming gRPC listener instead of the HTTP control port |
+
+- **`--wire-format safetensors`** removes pickle from the wire (no arbitrary-code
+  deserialization) and makes every tensor's dtype/shape explicit. The codec is
+  negotiated, so a mixed old/new fleet stays interoperable; the upload also stamps
+  the codec per request.
+- **`--grpc`** moves the bulk legs onto an HTTP/2 streaming listener (chunked, with
+  backpressure), advertised via `/info`; workers negotiate it and fall back to HTTP
+  if a server doesn't offer it. It **supersedes** `--bulk-cleartext` (gRPC is the
+  single bulk fast-path). The control plane (register / heartbeat / `/info`) stays
+  on HTTP. The gRPC listener **follows the control-plane TLS posture**: a TLS server
+  (a CA-provisioned cluster) runs gRPC over TLS too, with the worker authenticating
+  by **bearer over the encrypted channel**; a cleartext server runs gRPC cleartext
+  (trusted-LAN). gRPC TLS has no `CERT_OPTIONAL` equivalent, so the bulk plane
+  authenticates by bearer rather than the control plane's mTLS-or-bearer — the
+  worker always holds the token, and TLS still provides encryption + server
+  authentication. Best paid off on large models / slow links, where the streaming +
+  framing wins matter; for tiny experiments the HTTP default is fine.
+
+Both knobs are available wherever a DiLoCo server is launched: the direct
+`forgather diloco server` CLI, a scheduled server job (`forgather diloco server`
+through the forgather server, which threads them onto the spawned argv), and the
+webui's **DiLoCo Server** modal (a wire-format selector + a gRPC toggle in its
+security section). A running server's negotiated transport is surfaced in the
+webui DiLoCo panel.
 
 ## References
 
-- Douillard et al., "DiLoCo: Distributed Low-Communication Training of Language Models" (2024)
-- Douillard et al., "DiPaCo: Distributed Path Composition" (2024)
-- Douillard et al., "Asynchronous Local-SGD Training for Language Modeling" (2024) - Async DiLoCo, Delayed Nesterov, DyLU
-- Douillard et al., "Streaming DiLoCo with Overlapping Communication" (2024) - Fragment-based staggered sync
-- TorchFt (Meta) - fault-tolerant distributed training library
+**DiLoCo and direct lineage**
+
+- Douillard et al., "DiLoCo: Distributed Low-Communication Training of Language Models" ([arXiv:2311.08105](https://arxiv.org/abs/2311.08105))
+- Douillard et al., "DiPaCo: Distributed Path Composition" (2024) ([arXiv:2403.10616](https://arxiv.org/abs/2403.10616))
+- Liu et al., "Asynchronous Local-SGD Training for Language Modeling" (2024) — Async DiLoCo, Delayed Nesterov, DyLU ([arXiv:2401.09135](https://arxiv.org/abs/2401.09135))
+- Jaghouar, Ong & Hagemann, "OpenDiLoCo: An Open-Source Framework for Globally Distributed Low-Communication Training" (2024, [arXiv:2407.07852](https://arxiv.org/abs/2407.07852)) — first FP16 all-reduce of the pseudo-gradient (the origin of low-precision *upload* communication in the DiLoCo family)
+- Douillard et al., "Streaming DiLoCo with Overlapping Communication" (2025, [arXiv:2501.18512](https://arxiv.org/abs/2501.18512)) — fragment-based staggered sync; §2.4 sweeps the outer-gradient (upload) communication precision through bf16/fp8/fp4 with no observed regression. (Neither paper compresses the server→worker *download* of averaged weights — that is what `download_dtype=bf16` adds.)
+- Charles et al., "Communication-Efficient Language Model Training Scales Reliably and Robustly: Scaling Laws for DiLoCo" ([arXiv:2503.09799](https://arxiv.org/abs/2503.09799))
+- [TorchFt (Meta)](https://github.com/meta-pytorch/torchft) — fault-tolerant distributed training library
+
+**Local SGD, slow momentum, and the outer optimizer**
+
+- Wang, Tantia, Ballas & Rabbat, "SlowMo: Improving Communication-Efficient Distributed SGD with Slow Momentum" (ICLR 2020, [arXiv:1910.00643](https://arxiv.org/abs/1910.00643)) — the slow/outer-momentum update DiLoCo's outer optimizer generalizes
+- Lin, Stich, Patel & Jaggi, "Don't Use Large Mini-Batches, Use Local SGD" (ICLR 2020, [arXiv:1808.07217](https://arxiv.org/abs/1808.07217))
+- Zhang, Lucas, Ba & Hinton, "Lookahead Optimizer: k steps forward, 1 step back" (NeurIPS 2019, [arXiv:1907.08610](https://arxiv.org/abs/1907.08610)) — the single-worker local-SGD analog
+
+**Generalization / flat minima** (why local SGD can train *better*, not just cheaper)
+
+- Gu, Lyu, Huang & Arora, "Why (and When) does Local SGD Generalize Better than SGD?" (ICLR 2023, [arXiv:2303.01215](https://arxiv.org/abs/2303.01215)) — sharpness-reduction drift; needs small LR + long training
+- Izmailov et al., "Averaging Weights Leads to Wider Optima and Better Generalization" (SWA, [arXiv:1803.05407](https://arxiv.org/abs/1803.05407))
+- Keskar et al., "On Large-Batch Training for Deep Learning: Generalization Gap and Sharp Minima" (ICLR 2017, [arXiv:1609.04836](https://arxiv.org/abs/1609.04836))
+
+A worked, reproducible illustration of these effects (DiLoCo overtaking a DDP
+baseline at a longer budget; single-worker local-SGD generalizing better) is in
+the [canonical example](../../examples/tiny_experiments/diloco/README.md#extended-sweep-budget-sync-interval-and-single-worker-local-sgd).

@@ -36,9 +36,16 @@ multi-tenant setups).
 forgather tls init
 forgather tls status
 forgather server -H 0.0.0.0          # auto-on: HTTPS, refuses to bind without TLS
-forgather dataset-server start -H 0.0.0.0
+forgather dataset-server start --local-only -H 0.0.0.0
 forgather inf server -H 0.0.0.0 -m output_models/my_model
 ```
+
+With the Docker dev image, `./fgd tls-init` runs `forgather tls init`
+in the container (it shares your home directory, so the state lands in
+the same `~/.config/forgather/tls/`); set `host: 0.0.0.0` under `args:`
+in `~/.config/forgather/server/server_config.yaml` and
+`./fgd server restart`. See
+[Docker images](../getting-started/docker.md#serving-https).
 
 `forgather tls init` auto-detects hostnames (`socket.gethostname()`,
 `socket.getfqdn()`) and LAN IPs (psutil), then mints a server cert
@@ -400,6 +407,95 @@ Nodes tab in the webui on any node (or the sidebar Nodes group)
 and you should see every other node listed and reachable within
 one tick (~5s).
 
+### DiLoCo server
+
+The DiLoCo parameter server picks up the same shared TLS state and
+the same bearer-token pattern as `dataset_server` / `inference_server`.
+Once a node is provisioned (Step 3) you can launch it like any other
+server:
+
+```bash
+forgather diloco server -o /path/to/model -n 2 --port 8512 --tls
+```
+
+`--tls` forces TLS on for the run; the cert/key come from
+`~/.config/forgather/tls/`. The control plane (`/register`, `/status`,
+`/control/*`, `/heartbeat`, etc.) requires a bearer token by default —
+one is auto-generated and persisted to
+`~/.config/forgather/diloco_server/<port>.token` (mode 0600). Clients
+discover the token automatically when they connect to a loopback URL
+(matches the dataset_server model). For cross-host workers, copy the
+token onto the worker host or pass `FORGATHER_DILOCO_SERVER_TOKEN=...`
+to the trainer process.
+
+When TLS is enabled and the cluster CA bundle is present, the server
+also accepts mTLS handshakes: a client that presents a CA-signed cert
+at the TLS handshake is treated as cluster-authenticated and the
+bearer check is skipped (same `_PEER_ALLOWED_PATHS` pattern as
+`forgather server`). This lets webui proxies and CLI tools talk to a
+DiLoCo upstream using only the shared TLS material, with no extra
+token plumbing.
+
+#### Bulk data plane (throughput vs security)
+
+Pseudo-gradient and weight transfer can be moved to a separate
+cleartext listener via `--bulk-cleartext`:
+
+```bash
+# Control on 8512 (TLS + bearer); bulk on a server-picked ephemeral
+# port (cleartext, no auth).
+forgather diloco server -o /path/to/model -n 2 \
+    --port 8512 --tls \
+    --bulk-cleartext
+```
+
+`--bulk-cleartext` is a single toggle: the bulk listener is always
+cleartext, unauthenticated, and bound to an ephemeral port the server
+picks itself. Its only purpose is to bypass TLS for throughput on a
+trusted LAN — a TLS bulk plane would gain nothing over the control
+port, and a bearer token sent over a sniffable socket is theater
+(anyone on the wire reads the tensors anyway), so neither is offered.
+Workers learn the ephemeral port from the `X-Forgather-Bulk-Url`
+header on the `/register` response, which travels over the
+TLS-protected control plane — so there's nothing to copy onto worker
+command lines and no fixed port to manage. The control port keeps
+TLS + bearer regardless, so registration / heartbeat / control actions
+stay protected even when the bulk channel is wide open.
+
+**Threat model**: with the bulk plane unauthenticated, an attacker on
+the LAN can disrupt a training job (inject garbage pseudo-gradients,
+slow it down) but cannot take over the host. Every inbound tensor
+blob is loaded with `torch.load(..., weights_only=True)` regardless
+of port, which closes the pickle-RCE vector.
+
+#### Audit log
+
+Every register / deregister / eviction / outer-optimizer step /
+control action lands as a JSON line in `<output_dir>/diloco_audit.log`.
+Best-effort — write failures log a warning and don't fail the
+operation. Tokens are never written to this file.
+
+#### Migrating an existing no-auth deployment
+
+If you've been running DiLoCo workers against a pre-#90 server (no
+TLS, no bearer), three paths to bring auth online without a flag day:
+
+1. **Loopback-only setup.** Restart the server with no extra flags:
+   the per-port token is auto-generated and persisted to
+   `~/.config/forgather/diloco_server/<port>.token`. Workers that
+   talk to the server via `localhost` / `127.0.0.1` pick the token
+   up automatically — no worker changes needed.
+2. **Cross-host workers.** Copy the per-port token file to each
+   worker host at the same path, or set
+   `FORGATHER_DILOCO_SERVER_TOKEN=<token>` in the worker process's
+   environment. The webui spawner sets this for managed jobs;
+   bare-metal workers need to wire it through their launch script
+   (`forgather submit --diloco` propagates it via trainer env vars).
+3. **Stay on no-auth.** Add `--no-auth` to the server command. The
+   audit log + `weights_only=True` torch.load hardening still apply,
+   so an attacker can disrupt training but cannot escalate to RCE.
+   Only do this on a network you fully trust.
+
 ### Adding a node later
 
 The same Step-3 procedure for one more node, no cluster restart
@@ -468,7 +564,7 @@ curl --cacert ~/.config/forgather/tls/ca/ca.crt \
     https://$(hostname):8765/api/health
 
 # 4. From a peer (after `tls install` / `import-ca`).
-forgather sched status   # uses the shared bundle automatically
+forgather job scheduler status   # uses the shared bundle automatically
 ```
 
 ## Trusting the CA from a browser
@@ -508,7 +604,7 @@ ssh <forgather-host> 'forgather tls export-ca -o /tmp/forgather-ca.crt'
 scp <forgather-host>:/tmp/forgather-ca.crt .
 ```
 
-For containerized servers (`docker/runtime/run.sh`), the same cert
+For containerized servers (`./fgd --runtime server`), the same cert
 lives inside the state volume:
 
 ```bash
@@ -631,6 +727,12 @@ The runtime image (`docker/runtime/`) mounts a state volume at
 the same directory the TLS module uses, so any TLS state lives in
 the volume and persists across `docker rm`.
 
+The container's server listens on `0.0.0.0`, so it starts only with
+TLS state in place (one of the patterns below) or with
+`./fgd --runtime server --insecure` — plaintext, for a protected LAN.
+Without either, the server exits at startup; `./fgd` shows its log and
+the two options.
+
 Four deployment patterns:
 
 **0. Bake the TLS state into the image (recommended for clusters):**
@@ -643,7 +745,7 @@ every container that gets pulled from it already shares trust.
 
 ```bash
 # On the dev workstation where you've already run `forgather tls init`:
-TLS_BAKE_FROM_HOST=1 docker/runtime/build.sh forgather:cluster
+TLS_BAKE_FROM_HOST=1 ./fgd --runtime build forgather:cluster
 
 # Distribute to peers (private registry):
 docker tag forgather:cluster myregistry.lan/forgather:cluster
@@ -653,7 +755,7 @@ docker push myregistry.lan/forgather:cluster
 docker save forgather:cluster | ssh peer.lan 'docker load'
 
 # On each peer:
-IMAGE=forgather:cluster docker/runtime/run.sh --recreate
+./fgd --runtime recreate --image forgather:cluster
 ```
 
 Every peer container, on first start, copies the baked seed into its
@@ -674,7 +776,7 @@ Alternative bake sources:
 ```bash
 # Explicit path (e.g. CI workspace with a CA built specifically
 # for this build):
-TLS_BAKE_FROM_DIR=/path/to/tls-state docker/runtime/build.sh
+TLS_BAKE_FROM_DIR=/path/to/tls-state ./fgd --runtime build
 
 # Multi-build coordination: mint a CA once, bake the *same* CA into
 # multiple images (so independently-built images can still talk to
@@ -697,13 +799,25 @@ Three runtime-only patterns (no bake), in order of complexity:
 **1. Single-machine HTTPS bring-up (recommended for first-time users):**
 
 ```bash
-TLS_INIT=1 docker/runtime/run.sh --recreate
+./fgd --runtime recreate --tls-init
 ```
 
-`TLS_INIT=1` makes the container run `forgather tls init` on first
+`--tls-init` makes the container run `forgather tls init` on first
 start (no-op on subsequent starts — the cert is in the named volume
 already). The launcher detects TLS state and prints the
 `https://…?token=…` URL.
+
+For a container that already exists, provision TLS in place and
+restart the server:
+
+```bash
+./fgd --runtime tls-init           # forgather tls init in the container
+./fgd --runtime server restart
+```
+
+Under bridge networking (the runtime default) the container's own
+detected names aren't the ones a browser uses; `./fgd tls-init` adds
+this machine's hostname, and `--hostname` / `--ip` add more.
 
 To trust the container's CA from the host browser:
 
@@ -722,12 +836,12 @@ bind-mount your host config dir into the container so both share
 the same CA + cert:
 
 ```bash
-STATE_VOLUME=$HOME/.config/forgather docker/runtime/run.sh --recreate
+./fgd --runtime recreate --state-volume $HOME/.config/forgather
 ```
 
 The container sees the host's TLS state and serves HTTPS off the
 same CA. The CLI on the host already trusts that CA, so
-`forgather sched status` from outside the container Just Works.
+`forgather job scheduler status` from outside the container Just Works.
 
 **3. Multi-node cluster with one CA holder (no bake):**
 
@@ -754,14 +868,13 @@ forgather tls install --cert /tmp/peer-tls/server.crt \
 # it to land in the host's real config dir)
 
 # Launch the container reusing that state.
-CLUSTER=mycluster NETWORK=host \
-    STATE_VOLUME=$HOME/forgather-state \
-    docker/runtime/run.sh --recreate
+./fgd --runtime recreate --network host --cluster mycluster \
+    --state-volume $HOME/forgather-state
 ```
 
-> **`NO_AUTH=1` is independent of TLS.** Set both for the smoke-test
+> **`--no-auth` is independent of TLS.** Set both for the smoke-test
 > mode used by `tests/smoke_runtime_multinode.sh`; set neither for
-> a production-shape deployment. `TLS_INIT=1` + `NO_AUTH=1`
+> a production-shape deployment. `--tls-init` + `--no-auth`
 > together gives encrypted-transport-but-no-token-required, which
 > is the right tradeoff for a fully trusted LAN where peers can't
 > easily share tokens but can still benefit from preventing
@@ -966,8 +1079,8 @@ All three servers (`forgather server`, `dataset-server start`,
 
 ## CLI clients
 
-CLI clients (`forgather control`, `forgather job`, `forgather sched`,
-`forgather gpu`, `forgather cluster`, `forgather dataset-server
+CLI clients (`forgather job`, `forgather submit`, `forgather gpu`,
+`forgather cluster`, `forgather dataset-server
 status|list|cache|local`) pick the scheme + CA bundle up from the
 shared config automatically. Override with the env vars:
 

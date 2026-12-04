@@ -13,16 +13,19 @@ from starlette.types import Scope
 
 from . import cluster, cluster_journal, scheduler, search_roots, server_config, services
 from .auth import AuthMiddleware
+from .routes import agent as agent_routes
 from .routes import auth as auth_routes
 from .routes import cluster as cluster_routes
 from .routes import configs as configs_routes
 from .routes import dataset_server as dataset_server_routes
+from .routes import diloco as diloco_routes
 from .routes import docs as docs_routes
 from .routes import fs as fs_routes
 from .routes import generation_configs as generation_configs_routes
 from .routes import gpus as gpus_routes
 from .routes import inference_proxy as inference_proxy_routes
 from .routes import jobs as jobs_routes
+from .routes import math as math_routes
 from .routes import models as models_routes
 from .routes import projects as projects_routes
 from .routes import queue as queue_routes
@@ -53,7 +56,13 @@ async def lifespan(app: FastAPI):
     if cluster.is_active():
         # Lazy import: zeroconf and the membership module pull in net
         # subsystems we don't want loading on standalone servers.
-        from . import cluster_dataset_inventory, cluster_discovery, cluster_membership
+        from . import (
+            cluster_dataset_inventory,
+            cluster_diloco_inventory,
+            cluster_discovery,
+            cluster_inference_inventory,
+            cluster_membership,
+        )
 
         cluster_journal.init()
         discovery_handle = cluster_discovery.ClusterDiscovery()
@@ -78,22 +87,50 @@ async def lifespan(app: FastAPI):
         cluster_membership.register_role_change_listener(
             lambda _prev, _new: cluster_dataset_inventory.wake_loops()
         )
+        # Same wake hook for the inference inventory — a newly-elected
+        # master populates its picker contents on the first tick rather
+        # than waiting one full ``COLLECT_INTERVAL_SECONDS``.
+        cluster_membership.register_role_change_listener(
+            lambda _prev, _new: cluster_inference_inventory.wake_loops()
+        )
+        # And the same hook for the DiLoCo inventory.
+        cluster_membership.register_role_change_listener(
+            lambda _prev, _new: cluster_diloco_inventory.wake_loops()
+        )
         tasks.append(asyncio.create_task(cluster_membership.membership_loop()))
         # Dataset-server cluster-routing inventory. All three loops
         # run on every node but self-gate on master status — failover
         # to a new master is automatic.
         tasks.append(
-            asyncio.create_task(
-                cluster_dataset_inventory.master_collect_servers_loop()
-            )
+            asyncio.create_task(cluster_dataset_inventory.master_collect_servers_loop())
         )
         tasks.append(
             asyncio.create_task(cluster_dataset_inventory.master_health_loop())
         )
         tasks.append(
+            asyncio.create_task(cluster_dataset_inventory.master_dataset_refresh_loop())
+        )
+        # Inference-server cluster picker inventory. Two loops (collect
+        # + health) — no dataset-refresh analog because inference
+        # servers don't have a dataset listing to mirror. Same self-
+        # gate on master status as the dataset loops.
+        tasks.append(
             asyncio.create_task(
-                cluster_dataset_inventory.master_dataset_refresh_loop()
+                cluster_inference_inventory.master_collect_servers_loop()
             )
+        )
+        tasks.append(
+            asyncio.create_task(cluster_inference_inventory.master_health_loop())
+        )
+        # DiLoCo-server cluster inventory. Same two-loop shape as the
+        # inference picker — collect + health, self-gating on master.
+        tasks.append(
+            asyncio.create_task(
+                cluster_diloco_inventory.master_collect_servers_loop()
+            )
+        )
+        tasks.append(
+            asyncio.create_task(cluster_diloco_inventory.master_health_loop())
         )
 
     # Enqueue auto-start services declared in the server config before
@@ -217,18 +254,21 @@ def create_app() -> FastAPI:
             "identity": hashlib.sha256(repo.encode("utf-8")).hexdigest()[:12],
         }
 
+    app.include_router(agent_routes.router, prefix="/api")
     app.include_router(auth_routes.router, prefix="/api")
     app.include_router(cluster_routes.router, prefix="/api")
     app.include_router(search_roots_routes.router, prefix="/api")
     app.include_router(projects_routes.router, prefix="/api")
     app.include_router(configs_routes.router, prefix="/api")
     app.include_router(dataset_server_routes.router, prefix="/api")
+    app.include_router(diloco_routes.router, prefix="/api")
     app.include_router(docs_routes.router, prefix="/api")
     app.include_router(fs_routes.router, prefix="/api")
     app.include_router(generation_configs_routes.router, prefix="/api")
     app.include_router(gpus_routes.router, prefix="/api")
     app.include_router(inference_proxy_routes.router, prefix="/api")
     app.include_router(jobs_routes.router, prefix="/api")
+    app.include_router(math_routes.router, prefix="/api")
     app.include_router(models_routes.router, prefix="/api")
     app.include_router(queue_routes.router, prefix="/api")
     app.include_router(services_routes.router, prefix="/api")
