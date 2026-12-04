@@ -5,7 +5,7 @@
 ## Abstract
 
 DiLoCo trains a language model on several loosely coupled workers that
-synchronize only once every *H* optimizer steps. Two extensions relax the
+synchronize only once every $H$ optimizer steps. Two extensions relax the
 synchronization further: asynchronous DiLoCo removes the barrier at which
 workers wait for one another, and Streaming DiLoCo splits each synchronization
 into per-fragment exchanges spread over the local-training window. Both were
@@ -21,15 +21,15 @@ perplexity at equal wall-clock time. The source paper reports no per-token
 cost at all, so this part reproduces only qualitatively. (ii) Asynchronous training from random
 initialization diverges without the Delayed-Nesterov (DN) outer optimizer and
 remains far behind synchronous DiLoCo with it: +123% perplexity at the
-natural buffer depth *N* = *k* = 4, +28% at *N* = 8 and +67% at *N* = 16.
+natural buffer depth $N = k = 4$, +28% at $N = 8$ and +67% at $N = 16$.
 (iii) The gap is a property of the initialization regime rather than of
 asynchrony: started from a checkpoint pretrained for 500M tokens, the same
 asynchronous configurations finish within 7% of a synchronous run started from
-the same checkpoint, and the final result no longer depends on *N*. (iv) Under a
+the same checkpoint, and the final result no longer depends on $N$. (iv) Under a
 measured 4:1 spread in worker speed, Dynamic Local Updates (DyLU) reduces mean
 staleness from 2.33 to 1.50 but leaves final perplexity unchanged. We also
 observe that the DN buffer depth rescales the effective outer learning rate by
-*k*/*N*, which confounds depth with step size and offers an alternative reading
+$k/N$, which confounds depth with step size and offers an alternative reading
 of finding (ii). All results are single-seed and should be read as indicative.
 
 ## 1. Introduction
@@ -37,10 +37,10 @@ of finding (ii). All results are single-seed and should be read as indicative.
 Data-parallel training exchanges gradients at every optimizer step, which ties
 all workers to a fast, reliable interconnect. DiLoCo [1] replaces the per-step
 exchange with a two-level scheme in the federated-averaging family [4, 7]: each
-worker runs *H* steps of AdamW on its own replica, the resulting parameter
+worker runs $H$ steps of AdamW on its own replica, the resulting parameter
 displacements are averaged, and the average is applied to a shared model by an
 outer SGD optimizer with Nesterov momentum. Communication falls by a factor of
-*H*, and at *H* in the hundreds the method has been reported to match fully
+$H$, and at $H$ in the hundreds the method has been reported to match fully
 synchronous training [1, 9].
 
 Two costs remain. The first is the *barrier*: every outer step waits for every
@@ -93,68 +93,69 @@ limits of the study.
 
 ### 2.1 Notation
 
-There are *k* workers. θ denotes the shared (global) parameters held by a
-parameter server and θᵢ the replica of worker *i*. Workers take *H* inner steps
-between synchronizations. The outer optimizer has learning rate η and momentum
-β. *N* is the DN buffer depth and *P* the number of streaming fragments.
+There are $k$ workers. $\theta$ denotes the shared (global) parameters held by a
+parameter server and $\theta_i$ the replica of worker $i$. Workers take $H$ inner steps
+between synchronizations. The outer optimizer has learning rate $\eta$ and momentum
+$\beta$. $N$ is the DN buffer depth and $P$ the number of streaming fragments.
 
 ### 2.2 Synchronous DiLoCo
 
-At the start of a round every worker holds θ. Worker *i* runs *H* steps of
+At the start of a round every worker holds $\theta$. Worker $i$ runs $H$ steps of
 AdamW on its own data shard and returns the pseudo-gradient
-gᵢ = θ − θᵢ. The server averages the *k* pseudo-gradients and applies one
+$g_i = \theta - \theta_i$. The server averages the $k$ pseudo-gradients and applies one
 Nesterov step:
 
-```
-ḡ ← (1/k) Σᵢ gᵢ
-m ← β·m + ḡ
-θ ← θ − η·(ḡ + β·m)
-```
+$$
+\begin{aligned}
+\bar{g} &\leftarrow \frac{1}{k}\sum_{i=1}^{k} g_i \\
+m &\leftarrow \beta m + \bar{g} \\
+\theta &\leftarrow \theta - \eta\,(\bar{g} + \beta m)
+\end{aligned}
+$$
 
-All workers then adopt the new θ. Each outer step therefore consumes exactly
-*k* pseudo-gradients, all computed from the same starting point.
+All workers then adopt the new $\theta$. Each outer step therefore consumes exactly
+$k$ pseudo-gradients, all computed from the same starting point.
 
 ### 2.3 Asynchronous DiLoCo
 
-Without the barrier, a worker submits gᵢ whenever it finishes its *H* steps and
-immediately receives the current θ. Between the moment a worker fetched its
+Without the barrier, a worker submits $g_i$ whenever it finishes its $H$ steps and
+immediately receives the current $\theta$. Between the moment a worker fetched its
 starting point and the moment its pseudo-gradient is applied, other workers
 have advanced the global model. We call the number of intervening outer updates
-the *staleness* of the submission. With *k* workers of equal speed that have
-drifted out of phase, each submission arrives after *k* − 1 others.
+the *staleness* of the submission. With $k$ workers of equal speed that have
+drifted out of phase, each submission arrives after $k - 1$ others.
 
 **Delayed Nesterov.** Applying a full Nesterov step to every arriving
-pseudo-gradient updates momentum *k* times more often than the synchronous
+pseudo-gradient updates momentum $k$ times more often than the synchronous
 scheme, on inputs that are individually noisier and stale. Liu et al. [2]
 report that this naive scheme converges to a clearly worse perplexity than
 synchronous DiLoCo even with identical workers, and that lowering the outer
 learning rate does not repair it. Their Delayed-Nesterov update (Algorithm 3
-of [2], which we use with its default *c* = 0) separates the two parts of the
+of [2], which we use with its default $c = 0$) separates the two parts of the
 step. Each submission contributes a small
-immediate descent step, and momentum is updated only once every *N*
-submissions, from their running sum Δ:
+immediate descent step, and momentum is updated only once every $N$
+submissions, from their running sum $\Delta$:
 
-```
-on every submission g:
-    θ ← θ − (η/N)·g
-    Δ ← Δ + g
-on every N-th submission, additionally:
-    m ← β·m + Δ/N
-    θ ← θ − η·β·m
-    Δ ← 0
-```
+$$
+\begin{aligned}
+&\text{on every submission } g: \\
+&\qquad \theta \leftarrow \theta - \frac{\eta}{N}\,g, \qquad \Delta \leftarrow \Delta + g \\
+&\text{on every } N\text{-th submission, additionally:} \\
+&\qquad m \leftarrow \beta m + \frac{\Delta}{N}, \qquad \theta \leftarrow \theta - \eta\beta m, \qquad \Delta \leftarrow 0
+\end{aligned}
+$$
 
-For *N* = 1 this is the plain Nesterov step. The state is one accumulator and
-one momentum buffer regardless of *N*. The setting *N* = *k* makes one momentum
+For $N = 1$ this is the plain Nesterov step. The state is one accumulator and
+one momentum buffer regardless of $N$. The setting $N = k$ makes one momentum
 update correspond to one full round of submissions, so that DN coincides with
 the synchronous update when workers of equal speed submit in rotation. The
-source paper considers *N* ∈ {4, 8, 16}, the same values as its worker counts,
-without singling out a default; we take *N* = *k* as the natural one.
+source paper considers $N \in \{4, 8, 16\}$, the same values as its worker counts,
+without singling out a default; we take $N = k$ as the natural one.
 
 **Dynamic Local Updates.** When workers differ in speed, a slow worker's
 submission is stale by many updates from faster workers. DyLU assigns each
 worker a number of inner steps proportional to its measured speed,
-Hᵢ = ⌊(vᵢ / v_max)·H⌋, so that all workers return at approximately the same
+$H_i = \lfloor (v_i / v_{\max})\,H \rfloor$, so that all workers return at approximately the same
 wall-clock interval.
 
 **Grace period.** The server may hold an arriving submission for a short time
@@ -165,14 +166,14 @@ study it; its effect is on the wall-clock tail of a heterogeneous worker pool.
 
 ### 2.4 Streaming DiLoCo
 
-Streaming DiLoCo [3] divides the parameters into *P* fragments, each a set of
+Streaming DiLoCo [3] divides the parameters into $P$ fragments, each a set of
 whole transformer blocks, and synchronizes one fragment at a time on a
-staggered schedule, so that every fragment is still synchronized once per *H*
+staggered schedule, so that every fragment is still synchronized once per $H$
 steps but no single exchange carries the full model. The barrier is retained:
-each fragment's outer step averages contributions from all *k* workers. Blocks
+each fragment's outer step averages contributions from all $k$ workers. Blocks
 are assigned to fragments either *sequentially* (contiguous runs of blocks) or
-in a *strided* pattern (fragment *f* receives blocks *f*, *f* + *P*,
-*f* + 2*P*, ...). In our implementation each fragment's outer step updates only
+in a *strided* pattern (fragment $f$ receives blocks $f$, $f + P$,
+$f + 2P$, ...). In our implementation each fragment's outer step updates only
 that fragment's parameters and momentum; the input embedding travels with the
 first fragment and the output head with the last. Ours is a parameter-server
 realization; the source method exchanges fragments by all-reduce, blends each
@@ -203,22 +204,22 @@ synchronizations.
 
 | | |
 |---|---|
-| Workers *k* | 4 (one GPU each) |
-| Inner steps *H* | 100 |
-| Inner optimizer | AdamW [13], peak learning rate 2.07 × 10⁻⁴ |
-| Inner schedule | warmup–stable–decay [15]; 1,606 warmup steps; floor 2.07 × 10⁻⁵ |
+| Workers $k$ | 4 (one GPU each) |
+| Inner steps $H$ | 100 |
+| Inner optimizer | AdamW [13], peak learning rate $2.07 \times 10^{-4}$ |
+| Inner schedule | warmup–stable–decay [15]; 1,606 warmup steps; floor $2.07 \times 10^{-5}$ |
 | Batch | 8 sequences × 4,096 tokens = 32,768 tokens per worker step |
-| Outer optimizer | SGD with Nesterov momentum, η = 0.7, β = 0.9 |
-| Token budget | 2 × 10⁹ (all workers combined) |
+| Outer optimizer | SGD with Nesterov momentum, $\eta = 0.7$, $\beta = 0.9$ |
+| Token budget | $2 \times 10^{9}$ (all workers combined) |
 | Seed | 42 |
 | Transport | gRPC, safetensors serialization |
 | Hardware | 4 × NVIDIA RTX 4090, single host, loopback networking |
 
-The inner learning rate is a base rate of 1.5 × 10⁻⁴ defined at a 16,384-token
+The inner learning rate is a base rate of $1.5 \times 10^{-4}$ defined at a 16,384-token
 batch and scaled by the square root of the batch-size ratio. The outer
-hyperparameters are those of [1], which uses *H* = 500 and *k* = 8 by default;
-[3] uses *H* = 100 with a lower outer learning rate of 0.4, and [2] uses
-*H* = 50. No hyperparameter was tuned per condition.
+hyperparameters are those of [1], which uses $H = 500$ and $k = 8$ by default;
+[3] uses $H = 100$ with a lower outer learning rate of 0.4, and [2] uses
+$H = 50$. No hyperparameter was tuned per condition.
 
 ### 3.3 Conditions
 
@@ -232,20 +233,20 @@ perturbations of Section 3.4.
 | Condition | Initialization | Synchronization | Worker timing |
 |---|---|---|---|
 | `baseline` | random | synchronous | unperturbed |
-| `stream_str2` | random | streaming, *P* = 2, strided | unperturbed |
-| `stream_seq2` | random | streaming, *P* = 2, sequential | unperturbed |
-| `stream_str5` | random | streaming, *P* = 5, strided | unperturbed |
+| `stream_str2` | random | streaming, $P = 2$, strided | unperturbed |
+| `stream_seq2` | random | streaming, $P = 2$, sequential | unperturbed |
+| `stream_str5` | random | streaming, $P = 5$, strided | unperturbed |
 | `async_nodn` | random | asynchronous, plain Nesterov | jitter |
-| `async_dn4` | random | asynchronous, DN, *N* = 4 | jitter |
-| `async_dn8` | random | asynchronous, DN, *N* = 8 | jitter |
-| `async_dn16` | random | asynchronous, DN, *N* = 16 | jitter |
+| `async_dn4` | random | asynchronous, DN, $N = 4$ | jitter |
+| `async_dn8` | random | asynchronous, DN, $N = 8$ | jitter |
+| `async_dn16` | random | asynchronous, DN, $N = 16$ | jitter |
 | `warm_baseline` | pretrained | synchronous | unperturbed |
-| `warm_async_dn4` | pretrained | asynchronous, DN, *N* = 4 | jitter |
-| `warm_async_dn8` | pretrained | asynchronous, DN, *N* = 8 | jitter |
-| `warm_dylu_off` | pretrained | asynchronous, DN, *N* = 4 | 4:1 spread |
-| `warm_dylu_on` | pretrained | asynchronous, DN, *N* = 4, DyLU | 4:1 spread |
+| `warm_async_dn4` | pretrained | asynchronous, DN, $N = 4$ | jitter |
+| `warm_async_dn8` | pretrained | asynchronous, DN, $N = 8$ | jitter |
+| `warm_dylu_off` | pretrained | asynchronous, DN, $N = 4$ | 4:1 spread |
+| `warm_dylu_on` | pretrained | asynchronous, DN, $N = 4$, DyLU | 4:1 spread |
 
-With 10 blocks, *P* = 2 and *P* = 5 are the fragment counts that divide the
+With 10 blocks, $P = 2$ and $P = 5$ are the fragment counts that divide the
 model evenly, giving fragments of five and two blocks. These bracket the
 three-block fragments used throughout [3].
 
@@ -267,10 +268,10 @@ timing in two ways.
 after every inner step, from a generator seeded per worker. Mean speed is
 identical across workers, but their phases decorrelate, so submissions arrive
 one at a time in rotation. This produces the equal-speed staleness of
-*k* − 1 = 3 described in Section 2.3 without a slow worker. As a check, we
+$k - 1 = 3$ described in Section 2.3 without a slow worker. As a check, we
 read each worker's lag behind the server's update counter from a status
 snapshot taken during the run. For fully decorrelated equal-speed workers the
-lags at any instant are {0, 1, ..., *k* − 1}, with mean (*k* − 1)/2 = 1.5; the
+lags at any instant are $\{0, 1, \ldots, k - 1\}$, with mean $(k - 1)/2 = 1.5$; the
 measured means are given in Table 4.
 
 *Spread.* For the DyLU comparison each worker sleeps for a fixed duration per
@@ -312,9 +313,9 @@ run once.
 | Condition | Eval loss | Perplexity | Relative perplexity | Wall-clock (min) |
 |---|---|---|---|---|
 | Synchronous baseline | 2.859 | 17.44 | — | 50.5 |
-| Streaming, *P* = 2, strided | 2.992 | 19.93 | +14.3% | 45.1 |
-| Streaming, *P* = 2, sequential | 3.001 | 20.11 | +15.3% | 45.1 |
-| Streaming, *P* = 5, strided | 2.919 | 18.52 | +6.2% | 44.5 |
+| Streaming, $P = 2$, strided | 2.992 | 19.93 | +14.3% | 45.1 |
+| Streaming, $P = 2$, sequential | 3.001 | 20.11 | +15.3% | 45.1 |
+| Streaming, $P = 5$, strided | 2.919 | 18.52 | +6.2% | 44.5 |
 
 All three streaming conditions train stably and finish behind the baseline per
 token (Table 4a, Figure 1). The two-fragment conditions trail by about 14–15%
@@ -325,19 +326,19 @@ the two-fragment gap is largest early (over 40% at 250M tokens) and narrows as
 training proceeds.
 
 These costs are larger than in the source paper, which reports evaluation
-losses for streaming within 0.01 of plain DiLoCo at equal *H* from 35M to 1B
+losses for streaming within 0.01 of plain DiLoCo at equal $H$ from 35M to 1B
 parameters [3]. Those results use two replicas, and [3] notes slightly worse
 performance with four; our model is also at the bottom of their size range and
 our implementation differs as described in Section 2.4. We cannot say which of
 these accounts for the difference.
 
-The assignment pattern has a small effect. At *P* = 2 the strided run is ahead
+The assignment pattern has a small effect. At $P = 2$ the strided run is ahead
 of the sequential run at most evaluations after 500M tokens, by 1% at the end
 and never by more than 3.5%, and the two briefly exchange places near 750M
 tokens. The direction agrees with [3], which describes strided assignment as
 slightly better, but a difference of this size cannot be separated from seed
 variation with one run each. We could not test the pattern at
-*P* = 5 against a sequential counterpart within the study budget.
+$P = 5$ against a sequential counterpart within the study budget.
 
 ![Evaluation perplexity against total tokens for the streaming conditions, and final perplexity per condition](assets/streaming.png)
 
@@ -372,9 +373,9 @@ jitter. Mean staleness is the mean worker lag in a single status snapshot
 |---|---|---|---|---|
 | Synchronous baseline | 2.859 | 17.44 | — | — |
 | Asynchronous, plain Nesterov | 8.323 | 4118 | diverged | 3.0 |
-| Asynchronous, DN, *N* = 4 | 3.661 | 38.90 | +123% | 1.5 |
-| Asynchronous, DN, *N* = 8 | 3.107 | 22.36 | +28% | 1.5 |
-| Asynchronous, DN, *N* = 16 | 3.373 | 29.16 | +67% | 1.3 |
+| Asynchronous, DN, $N = 4$ | 3.661 | 38.90 | +123% | 1.5 |
+| Asynchronous, DN, $N = 8$ | 3.107 | 22.36 | +28% | 1.5 |
+| Asynchronous, DN, $N = 16$ | 3.373 | 29.16 | +67% | 1.3 |
 
 **Delayed Nesterov is necessary.** With plain Nesterov applied to each
 submission, the run diverges within the first 3% of the budget: the gradient
@@ -384,21 +385,21 @@ terminated by the divergence detector after a single evaluation at perplexity
 reported for the same scheme after pretraining [2]. Every DN condition trains
 to completion.
 
-**Delayed Nesterov at *N* = *k* is not sufficient.** At this depth the asynchronous run finishes at more than twice the perplexity of the
+**Delayed Nesterov at $N = k$ is not sufficient.** At this depth the asynchronous run finishes at more than twice the perplexity of the
 synchronous baseline. It reaches perplexity 40 after 1.9B tokens, a level the
 baseline passes at 0.46B.
 
-**Depth has a non-monotonic effect.** Doubling the buffer to *N* = 8 reduces the
-final gap from +123% to +28%. Doubling it again to *N* = 16 increases the gap
-to +67% (Figure 3). The ordering *N* = 8 < *N* = 16 < *N* = 4 holds at every
+**Depth has a non-monotonic effect.** Doubling the buffer to $N = 8$ reduces the
+final gap from +123% to +28%. Doubling it again to $N = 16$ increases the gap
+to +67% (Figure 3). The ordering $N = 8$, then $N = 16$, then $N = 4$ (best to worst) holds at every
 evaluation after the first 200M tokens. The early behaviour differs: deeper
-buffers start more slowly, and *N* = 16 has the highest perplexity of the three
+buffers start more slowly, and $N = 16$ has the highest perplexity of the three
 at the first evaluation.
 
 **The gap is still closing at the end of training.** Table 6 shows that the
 relative gap of every DN condition falls from each tabulated checkpoint to the
 next; for
-*N* = 8 it goes from +99% at 250M tokens to +28% at 2B. The asynchronous runs
+$N = 8$ it goes from +99% at 250M tokens to +28% at 2B. The asynchronous runs
 have not reached a plateau parallel to the baseline, so the final figures
 understate how far behind they are early and overstate how far behind they
 would be with a longer budget.
@@ -413,7 +414,7 @@ diverging. Right: the second half of training (linear scale).
 
 **Figure 4.** Training perplexity (left) and inner gradient norm (right) for
 the asynchronous conditions, log scale. The plain-Nesterov run shows the
-gradient-norm excursion that precedes divergence. *N* = 4 exhibits repeated
+gradient-norm excursion that precedes divergence. $N = 4$ exhibits repeated
 early excursions and afterwards settles at a lower gradient norm than the
 other runs while sitting at a higher loss.
 
@@ -426,15 +427,15 @@ repeats the cold-start result of Table 4b.
 | Condition | Eval loss | Perplexity | Relative perplexity (warm) | Relative perplexity (cold) |
 |---|---|---|---|---|
 | Synchronous baseline | 2.831 | 16.97 | — | — |
-| Asynchronous, DN, *N* = 4 | 2.895 | 18.09 | +6.6% | +123% |
-| Asynchronous, DN, *N* = 8 | 2.893 | 18.05 | +6.4% | +28% |
+| Asynchronous, DN, $N = 4$ | 2.895 | 18.09 | +6.6% | +123% |
+| Asynchronous, DN, $N = 8$ | 2.893 | 18.05 | +6.4% | +28% |
 
 Starting from the pretrained checkpoint removes most of the gap (Table 5,
 Figure 5). Both asynchronous conditions finish within 7% of the warm
 synchronous baseline, against +123% and +28% from scratch. The sensitivity to
 buffer depth largely goes with it: the two depths end 0.2 percentage points
 apart. The ordering is also reversed relative to the cold start. For most of
-the run *N* = 8 is slightly behind *N* = 4, by up to 7%, and the two meet only
+the run $N = 8$ is slightly behind $N = 4$, by up to 7%, and the two meet only
 at the end (Figure 5).
 
 The residual gap is consistent in sign. Both asynchronous runs are behind the
@@ -453,19 +454,19 @@ checkpoints).
 
 | Condition | 250M | 500M | 1B | 1.5B | Final |
 |---|---|---|---|---|---|
-| Streaming, *P* = 2, strided | +43% | +34% | +24% | +15% | +14% |
-| Streaming, *P* = 2, sequential | +42% | +35% | +26% | +17% | +15% |
-| Streaming, *P* = 5, strided | +6% | +10% | +7% | +5% | +6% |
-| Async, DN, *N* = 4 (cold) | +319% | +292% | +222% | +147% | +123% |
-| Async, DN, *N* = 8 (cold) | +99% | +91% | +69% | +42% | +28% |
-| Async, DN, *N* = 16 (cold) | +186% | +172% | +139% | +95% | +67% |
-| Async, DN, *N* = 4 (warm) | +4% | +3% | +9% | +2% | +7% |
-| Async, DN, *N* = 8 (warm) | +6% | +9% | +8% | +8% | +6% |
+| Streaming, $P = 2$, strided | +43% | +34% | +24% | +15% | +14% |
+| Streaming, $P = 2$, sequential | +42% | +35% | +26% | +17% | +15% |
+| Streaming, $P = 5$, strided | +6% | +10% | +7% | +5% | +6% |
+| Async, DN, $N = 4$ (cold) | +319% | +292% | +222% | +147% | +123% |
+| Async, DN, $N = 8$ (cold) | +99% | +91% | +69% | +42% | +28% |
+| Async, DN, $N = 16$ (cold) | +186% | +172% | +139% | +95% | +67% |
+| Async, DN, $N = 4$ (warm) | +4% | +3% | +9% | +2% | +7% |
+| Async, DN, $N = 8$ (warm) | +6% | +9% | +8% | +8% | +6% |
 
 ### 4.4 Dynamic Local Updates
 
 **Table 7.** DyLU off and on under the 4:1 speed spread of Table 3,
-warm-started, DN with *N* = 4. Relative perplexity is against the warm
+warm-started, DN with $N = 4$. Relative perplexity is against the warm
 synchronous baseline of Table 5.
 
 | Condition | Eval loss | Perplexity | Relative perplexity | Mean staleness | Outer updates |
@@ -511,14 +512,14 @@ We do not interpret the difference.
 ### 5.1 Buffer depth and effective outer learning rate
 
 The DN update couples buffer depth to step size. Consider a constant
-pseudo-gradient *g*. In the synchronous scheme the steady-state displacement
-per outer step is η·*g*/(1 − β), and one outer step consumes *k*
-pseudo-gradients. Under DN, a full buffer cycle applies *N* immediate steps of
-(η/*N*)·*g* and one momentum step, for a steady-state displacement that is
-again η·*g*/(1 − β), but the cycle consumes *N* pseudo-gradients. Per
-pseudo-gradient, and hence per token, DN moves the global model by *k*/*N*
-times the synchronous amount. At *N* = *k* the two agree. At *N* = 2*k* the
-effective outer learning rate is halved, and at *N* = 4*k* it is quartered. The
+pseudo-gradient $g$. In the synchronous scheme the steady-state displacement
+per outer step is $\eta g/(1 - \beta)$, and one outer step consumes $k$
+pseudo-gradients. Under DN, a full buffer cycle applies $N$ immediate steps of
+$(\eta/N)\,g$ and one momentum step, for a steady-state displacement that is
+again $\eta g/(1 - \beta)$, but the cycle consumes $N$ pseudo-gradients. Per
+pseudo-gradient, and hence per token, DN moves the global model by $k/N$
+times the synchronous amount. At $N = k$ the two agree. At $N = 2k$ the
+effective outer learning rate is halved, and at $N = 4k$ it is quartered. The
 momentum horizon, measured in tokens, lengthens by the same factor.
 
 The depth sweep of Section 4.2 is therefore also a sweep of the effective outer
@@ -527,13 +528,13 @@ learning-rate sweep around an optimum looks like. Two readings of the
 cold-start result are consistent with our data. In the first, deeper buffers
 help because each momentum update averages more submissions and so sees less
 stale noise, up to the point where the delay in applying momentum itself slows
-progress. In the second, η = 0.7 is simply too large for stale updates early in
-training, and *N* = 8 helps because it halves η. The slower start of the deeper
-buffers and the repeated early gradient-norm excursions at *N* = 4 (Figure 4)
-are compatible with either. An experiment that varies *N* while holding
-η·*k*/*N* fixed would separate them; we have not run it. The warm-start runs
+progress. In the second, $\eta = 0.7$ is simply too large for stale updates early in
+training, and $N = 8$ helps because it halves $\eta$. The slower start of the deeper
+buffers and the repeated early gradient-norm excursions at $N = 4$ (Figure 4)
+are compatible with either. An experiment that varies $N$ while holding
+$\eta\cdot k/N$ fixed would separate them; we have not run it. The warm-start runs
 add one data point: there the condition with the halved effective learning
-rate (*N* = 8) is slightly behind for most of training, as one would expect
+rate ($N = 8$) is slightly behind for most of training, as one would expect
 once a smaller step is no longer needed for stability.
 
 ### 5.2 Why initialization matters
@@ -567,11 +568,11 @@ configuration option.
    bring the asynchronous penalty below 7%; we did not determine the minimum.
 2. **Always enable Delayed Nesterov with asynchronous training.** Plain
    Nesterov diverged within 3% of the budget under a staleness of three.
-3. **After a warm start, use *N* = *k*.** A deeper buffer did not improve the
-   final result, and *N* = *k* preserves the synchronous effective learning
+3. **After a warm start, use $N = k$.** A deeper buffer did not improve the
+   final result, and $N = k$ preserves the synchronous effective learning
    rate.
-4. **If a cold start is unavoidable, treat *N* and η jointly.** *N* = 2*k* was
-   much better than *N* = *k* in our runs. Lowering η at *N* = *k* may achieve
+4. **If a cold start is unavoidable, treat $N$ and $\eta$ jointly.** $N = 2k$ was
+   much better than $N = k$ in our runs. Lowering $\eta$ at $N = k$ may achieve
    the same result and is the cheaper thing to try first.
 5. **Prefer fine fragmentation for streaming.** Two-block fragments cost less
    per token than five-block fragments and were no slower. Strided assignment
@@ -592,18 +593,18 @@ cold-start asynchronous gap, its dependence on depth, the collapse after a warm
 start, the granularity effect in streaming) are large relative to the variation
 visible between otherwise similar runs, which is on the order of a few percent.
 Effects of one or two percent in the final result (strided against sequential, DyLU on against off,
-*N* = 4 against *N* = 8 after a warm start) are not resolved, and we report
+$N = 4$ against $N = 8$ after a warm start) are not resolved, and we report
 them as no detectable difference.
 
-**One scale.** A 34.4M-parameter model, four workers, *H* = 100. Charles et
+**One scale.** A 34.4M-parameter model, four workers, $H = 100$. Charles et
 al. [9] report that DiLoCo compares more favourably with data-parallel training
 as models grow; the penalties measured here may be pessimistic for larger
-models. The source papers also use different *H*, worker counts and outer
+models. The source papers also use different $H$, worker counts and outer
 learning rates from ours (Section 3.2), so differences from their numbers are
 not attributable to scale alone.
 
 **Synthetic timing.** Staleness and heterogeneity were injected by sleeping.
-Staleness in the jitter conditions is nearly deterministic at *k* − 1, and the
+Staleness in the jitter conditions is nearly deterministic at $k - 1$, and the
 speed spread is static and much narrower than the widest studied in [2]. Real
 clusters produce heavier-tailed and time-varying
 delays.
@@ -663,7 +664,7 @@ qualitatively: it trains stably from scratch and loses nothing in
 time-to-perplexity at fine fragmentation, but carries a per-token cost of 6–15%
 that the original report does not show. Asynchronous DiLoCo reproduces
 conditionally. From a pretrained checkpoint it stays within 7% of synchronous
-DiLoCo at *N* = *k*, close to the parity of the original report. From
+DiLoCo at $N = k$, close to the parity of the original report. From
 random initialization it does not, even with Delayed Nesterov, and its
 behaviour becomes strongly dependent on a buffer-depth setting that also
 rescales the outer learning rate. DyLU performs its scheduling function with no
@@ -811,7 +812,7 @@ through worker environment variables passed with `submit --env`:
 `DILOCO_DEBUG_STEP_DELAY` set to 0, 0.24, 0.40 and 0.56 on workers 0–3 for the
 spread conditions. Jitter is drawn from a generator seeded by worker identity;
 workers sharing a seed would remain in phase. Because the sleep partly overlaps
-with asynchronous GPU work, a delay of *d* seconds adds about *d* − 0.09 s to a
+with asynchronous GPU work, a delay of $d$ seconds adds about $d - 0.09$ s to a
 0.156 s step; the delays were chosen to give step-time ratios of 1:2:3:4.
 
 **Grace period.** `./experiment.sh validate` includes an asynchronous run with a
@@ -829,9 +830,9 @@ synchronization backend.
 | Mechanism | `forgather diloco server` options |
 |---|---|
 | Synchronous DiLoCo | `--sync-every H` |
-| Streaming, *P* fragments | `--num-fragments P --fragment-assignment {strided,sequential}` |
+| Streaming, $P$ fragments | `--num-fragments P --fragment-assignment {strided,sequential}` |
 | Asynchronous, plain Nesterov | `--async` |
-| Delayed Nesterov, depth *N* | `--async --dn-buffer-size N` |
+| Delayed Nesterov, depth $N$ | `--async --dn-buffer-size N` |
 | Dynamic Local Updates | `--async --dn-buffer-size N --dylu --dylu-base-sync-every H` |
-| Grace period of *S* seconds | `--async --dn-buffer-size N --grace-period S` |
+| Grace period of $S$ seconds | `--async --dn-buffer-size N --grace-period S` |
 | Global token budget | `--token-budget T` (accepts `K`, `M`, `B` suffixes) |
