@@ -156,6 +156,7 @@ lib_docker_run_create() {
     echo "${tag}   NVIDIA CDI spec (${spec}) -- common after a driver upgrade or" >&2
     echo "${tag}   rollback. Regenerate it on the host, then retry:" >&2
     echo "${tag}     sudo nvidia-ctk cdi generate --output=${spec}" >&2
+    echo "${tag}   (A reboot also regenerates it: nvidia-cdi-refresh runs at boot.)" >&2
     if grep -q 'nvidia-persistenced' <<< "${err}"; then
         echo "${tag}   (Or restart the persistence daemon whose socket the spec names:" >&2
         echo "${tag}     sudo systemctl start nvidia-persistenced)" >&2

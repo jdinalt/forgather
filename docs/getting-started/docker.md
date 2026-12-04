@@ -999,8 +999,17 @@ sudo nvidia-ctk cdi generate --output=/var/run/cdi/nvidia.yaml
 ./fgd recreate
 ```
 
-For the persistence-daemon socket in particular,
-`sudo systemctl start nvidia-persistenced` also works. When
+A reboot also works, because `nvidia-cdi-refresh` regenerates the spec
+at boot, before Docker starts. For the persistence-daemon socket in
+particular, `sudo systemctl start nvidia-persistenced` also works.
+
+Containers started with `--runtime=nvidia` instead of `--gpus` use the
+toolkit's legacy mode, which works out the mounts from the live driver
+on every start, so a stale spec doesn't affect them. That's why other
+GPU containers on the same host can keep working while this one fails.
+Both modes use the host's driver libraries (`libcuda`, NVML), so both
+fail while the host driver itself is broken (`nvidia-smi` reports
+"Driver/library version mismatch"); a reboot fixes that. When
 `docker run` fails this way, `./fgd` detects it and prints these
 commands. If the host has no working NVIDIA driver (`nvidia-smi`
 fails), use `--gpus none` instead.
