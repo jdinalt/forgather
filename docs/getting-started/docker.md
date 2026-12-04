@@ -291,7 +291,7 @@ copies to N nodes.
 
 | Arg | Default | Notes |
 | - | - | - |
-| `TAG` | `forgather:latest` | Image tag. Use a versioned tag for distribution (e.g. `ghcr.io/jdinalt/forgather:1.2.0`). |
+| `TAG` | `forgather:latest` | Image tag. Use a versioned tag for distribution (e.g. `ghcr.io/jdinalt/forgather:1.3.0`). |
 
 **Env vars**
 
@@ -389,7 +389,7 @@ column names the matching [persistent override](#persistent-overrides)):
 ./fgd --runtime server --server-port 8888 --bind 0.0.0.0 --tls-init
 
 # Versioned release image:
-./fgd --runtime server --image ghcr.io/jdinalt/forgather:1.2.0 --tls-init
+./fgd --runtime server --image ghcr.io/jdinalt/forgather:1.3.0 --tls-init
 ```
 
 ### Persistent overrides
@@ -940,8 +940,8 @@ clone.**
 Tag and push as usual:
 
 ```bash
-docker tag forgather:latest ghcr.io/jdinalt/forgather:1.2.0
-docker push ghcr.io/jdinalt/forgather:1.2.0
+docker tag forgather:latest ghcr.io/jdinalt/forgather:1.3.0
+docker push ghcr.io/jdinalt/forgather:1.3.0
 ```
 
 Multi-arch builds (`linux/arm64`) are out of scope for this

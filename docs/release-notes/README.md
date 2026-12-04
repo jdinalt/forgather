@@ -2,6 +2,18 @@
 
 Per-release notes for Forgather. The most recent release is at the top.
 
+- **[1.3.0](v1.3.0.md)** — December 2026. Headline is DiLoCo as a
+  first-class run mode: `forgather submit --diloco`, server-scheduled
+  parameter server and workers, shared-memory / collective / gRPC sync
+  backends, streaming and async DiLoCo, a global token budget, and
+  multi-node + pipeline-parallel composition. Measured to beat DDP on eval
+  loss at 1x and 11x Chinchilla in `small-llm`. Also includes:
+    - an AI agent assistant in the web UI;
+    - a server-centric CLI (`forgather submit` / `forgather job`);
+    - multi-model inference and an inference-server registry;
+    - docs search (keyword / vector / hybrid);
+    - CPU-only support and the `./fgd` Docker front-end;
+    - a pinned dependency stack (transformers 5.24.1).
 - **[1.2.0](v1.2.0.md)** — May 2026. Headline is multi-node training:
   forgather server in cluster mode, a `forgather cluster` fan-out CLI,
   and TLS / mTLS across all three servers. Also includes:

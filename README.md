@@ -6,7 +6,9 @@ sharing a desktop's PCIe bus, or a few boxes linked by 1 Gbit
 Ethernet, no InfiniBand. Full-parameter fine-tune a 7B model at
 **53 K context on one RTX 3090 / 4090 / 5090**, pretrain Llama /
 Mistral / Qwen3 / Gemma-3 across two machines that DDP and FSDP would
-choke on, or run optimizer and scaling-law ablations overnight. Under
+choke on, train data-parallel with **DiLoCo** and get a *better* model than
+DDP while syncing ~20-500x less often, or run optimizer and scaling-law
+ablations overnight. Under
 the hood it's configuration-driven (template inheritance, no
 fork-the-training-script sprawl); the headline is what fits on your
 GPUs.
@@ -21,8 +23,11 @@ GPUs.
 > Browse projects, edit templates with Forgather-aware syntax
 > highlighting, queue runs into a GPU-aware scheduler, watch jobs
 > through a live TTY with per-card training-stat cards, then chat
-> with the trained model in-browser without leaving the page. Less
-> tmux-and-glue, more time on the experiment. The
+> with the trained model in-browser without leaving the page. A
+> built-in **AI agent assistant** (Claude, or your own local model)
+> can inspect projects, author configs, and launch runs, with every
+> action waiting for your approval. Less tmux-and-glue, more time on
+> the experiment. The
 > **[Forgather server walkthrough](./docs/guides/forgather-server-walkthrough.md)**
 > tours the whole thing end-to-end, from a fresh install through
 > training a small model and chatting with it.
@@ -53,14 +58,22 @@ knob, not a buried fork waiting to bite three months later.
   than DDP or FSDP — Forgather has trained a 7B model across two
   desktops linked only by 1 Gbit Ethernet, and the same design avoids
   the PCIe stalls FSDP hits on consumer hardware.
+- **DiLoCo that beats DDP, as a first-class run mode.** Workers train
+  locally and sync only every H steps through an outer optimizer. On
+  the [`small-llm`](./examples/pretrain/small-llm/README.md#diloco-distributed-low-communication)
+  pretraining project (162M Llama, 4 GPUs), 4-worker DiLoCo reached a
+  **lower eval loss than DDP** at both 1x Chinchilla (2.573 vs 2.651,
+  ~13% less wall-clock) and 11x (2.262 vs 2.329). One
+  `forgather submit --diloco` (or the web UI's Submit modal) schedules
+  the parameter server and workers. Workers can span machines and run
+  pipeline-parallel inside each replica.
 - **Multi-node training, without the multi-node tax.** Spinning up a
   pipeline-parallel finetune across machines normally means
   hand-rolled rendezvous, dataset distribution, port forwarding, mTLS,
   and coordinated job control — a different chore per job. With
-  Forgather, you install on each peer, start
-  `forgather server --cluster <name>`, and mDNS handles discovery;
-  `forgather cluster submit` fans a training bundle across the
-  hosts/GPUs you pick. A workstation with two 3090s, a couple of
+  Forgather, you install on each peer and start `forgather server`;
+  mDNS handles discovery, and `forgather submit --global` fans a
+  training bundle across the hosts/GPUs you pick. A workstation with two 3090s, a couple of
   borrowed gaming PCs on Ethernet, and a DGX Spark show up in the
   same Nodes panel — heterogeneous boxes are fine.
 - **No config duplication.** Inherit from a base template and
@@ -73,11 +86,12 @@ knob, not a buried fork waiting to bite three months later.
   emit a canonical HF Llama / Mistral / Qwen3 / Gemma-3 checkpoint,
   from which llama.cpp's `convert_hf_to_gguf.py` produces a GGUF for
   llama.cpp / ollama / LM Studio.
-- **Live job control + GPU-aware web UI.** Save, stop, or abort
-  running training jobs from another shell, coordinated across DDP /
-  FSDP-2 / pipeline workers; the web frontend drops `▶ Run` jobs into
-  a priority + GPU-policy queue with live TTY and an in-browser chat
-  client.
+- **Live job control + GPU-aware scheduler.** `forgather submit` (or
+  the web UI's `▶ Run`) drops jobs into a priority + GPU-policy
+  queue. `forgather job save|stop|abort` controls a running job from
+  any shell, coordinated across DDP / FSDP-2 / pipeline / DiLoCo
+  workers. The web UI adds a live TTY, an in-browser chat client, and
+  multi-model inference.
 - **HF-compatible distributed checkpoints.** Standard Safetensors
   shards readable by `transformers`, vLLM, and the llama.cpp
   converter; explicit state-sharing patterns above the on-disk format
@@ -156,14 +170,40 @@ for the same flow through the web UI.
 > Upstream is working on v5 compatibility; the integration will be
 > re-enabled once that lands.
 
-**Latest release: [1.2.0](./docs/release-notes/v1.2.0.md) (May 2026).**
-Headline is **multi-node training**: `forgather server --cluster <name>`
-puts a node into cluster mode, peers discover each other over mDNS,
-and a new `forgather cluster` CLI plus a Cluster panel in the web UI
-fan training bundles across selected hosts/GPUs. Native TLS / mTLS,
-a cluster-shared **dataset server** with O(1) resume, in-place server
-restart, a distributable runtime Docker image, and DGX Spark (GB10,
-aarch64) as a first-class cluster member. Multi-node guide:
+**Latest release: [1.3.0](./docs/release-notes/v1.3.0.md) (December 2026).**
+Headline is **DiLoCo** (Distributed Low-Communication training) as a
+first-class run mode. `forgather submit --diloco` and the web UI's
+Submit modal schedule the parameter server and workers as ordinary
+jobs. There's a choice of sync backends (HTTP with gRPC bulk transport,
+shared memory, collective), plus Streaming and async DiLoCo, bf16 wire
+precision, a cluster-wide token budget, crash-safe resume, and
+multi-node + pipeline-parallel composition. The release also shows that
+it pays off: in
+[`small-llm`](./examples/pretrain/small-llm/README.md#diloco-distributed-low-communication),
+4-worker DiLoCo beats DDP on eval loss at 1x and 11x Chinchilla. Start
+with the [DiLoCo guide](./docs/trainers/diloco.md) or the
+[walkthrough example](./examples/tiny_experiments/diloco/README.md).
+
+Also in 1.3.0:
+
+- an **AI agent assistant** in the web UI, with every action waiting for
+  your approval;
+- a **server-centric CLI** (`forgather submit`, `forgather job`);
+- **multi-model inference** and a registry for external inference
+  servers;
+- **docs search** (`forgather search`, keyword / vector / hybrid);
+- **CPU-only** training, eval and inference;
+- the **`./fgd`** Docker front-end;
+- a pinned dependency stack (transformers 5.24.1).
+
+Upgrading from 1.2.0? Read the
+[breaking changes](./docs/release-notes/v1.3.0.md#breaking-changes-read-these-before-upgrading)
+first.
+
+**1.2.0** (May 2026) added multi-node training: cluster mode with mDNS
+discovery, a Cluster panel in the web UI, native TLS / mTLS, a
+cluster-shared **dataset server** with O(1) resume, and DGX Spark
+(GB10, aarch64) as a first-class cluster member. Multi-node guide:
 [`docs/guides/multi-node-training.md`](./docs/guides/multi-node-training.md).
 
 For the full timeline (pre-1.2.0 highlights: web UI, sharded-checkpoint
@@ -233,8 +273,9 @@ in the config graph — useful when you want to see what a `!partial` /
 All first-class trainers — `basic` (single-GPU), `ddp` (with optional
 PostLocalSGD), `fsdp2` (FSDP-2 with configurable dtypes and CPU
 offload), `pipeline` (GPipe / 1F1B / Interleaved-1F1B / zero-bubble),
-and **DiLoCo** ([docs](./docs/trainers/diloco.md)) for very-low-
-bandwidth multi-machine training — share the same config surface, so
+and **DiLoCo** ([docs](./docs/trainers/diloco.md)), which syncs
+every H steps instead of every step, for slow links and, measured,
+better final loss than DDP — share the same config surface, so
 swapping between them is a YAML override, not a rewrite. An
 `AccelTrainer` wrapper and a Transformers-Trainer compatibility shim
 also exist for legacy code.
@@ -392,7 +433,8 @@ for the full directory map, see
 | Cut peak memory | [`examples/tiny_experiments/peak_memory`](./examples/tiny_experiments/peak_memory/README.md) | **81% peak-memory reduction** at ~2.7× throughput |
 | Pick an optimizer | [`examples/tiny_experiments/optimizers`](./examples/tiny_experiments/optimizers/README.md) | Ten-optimizer bake-off; Muon wins at small batch |
 | Pipeline-parallel recipes | [`examples/tiny_experiments/pipeline_parallel`](./examples/tiny_experiments/pipeline_parallel/README.md) | GPipe / 1F1B / ZBV / interleaved test harness |
-| Decentralised / bandwidth-limited training | [`examples/tiny_experiments/diloco`](./examples/tiny_experiments/diloco/README.md) | DiLoCo with pseudo-gradient compression |
+| Decentralised / bandwidth-limited training | [`examples/tiny_experiments/diloco`](./examples/tiny_experiments/diloco/README.md) | End-to-end DiLoCo walkthrough; DiLoCo vs DDP / PostLocalSGD sweep |
+| Streaming / async DiLoCo | [`examples/tiny_experiments/diloco_features`](./examples/tiny_experiments/diloco_features/README.md) | Paper-style reproduction study with practical recommendations |
 
 ### Building your own
 

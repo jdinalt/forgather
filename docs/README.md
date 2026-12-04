@@ -16,7 +16,7 @@ Follow these in order:
 4. **[Core Concepts](core-concepts/README.md)** — the configuration pipeline, projects, templates, and trainers.
 5. **[Tiny Llama tutorial](tutorials/tiny_llama/README.md)** — a hands-on first project.
 
-Current release: **[1.2.0](release-notes/v1.2.0.md)** ([all release notes](release-notes/README.md)).
+Current release: **[1.3.0](release-notes/v1.3.0.md)** ([all release notes](release-notes/README.md)).
 
 ---
 
