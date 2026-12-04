@@ -17,7 +17,7 @@ The workspace shares a common template library and base project configuration (`
 - **[pipeline_parallel](./pipeline_parallel/README.md)** - Test harness for the Pipeline Parallel trainer covering all supported PyTorch pipeline schedules, checkpoint save/resume, and activation checkpointing.
 - **[diloco](./diloco/README.md)** - Demonstrates DiLoCo (Distributed Low-Communication) training via `DiLoCoCallback`: multiple independent workers synchronize outer gradients at configurable intervals over standard network interfaces.
 - **[diloco_lowprec](./diloco_lowprec/README.md)** - Low-precision wire transport for DiLoCo: bf16 pseudo-gradient / parameter legs with optional stochastic rounding, and true-bf16 weight training — measuring the convergence cost of halving sync bandwidth.
-- **[diloco_features](./diloco_features/README.md)** - Measures what DiLoCo's communication-reduction knobs (streaming, async, DN-buffer, DyLU) cost in convergence, on a controlled ~1B-token run against the synchronous baseline.
+- **[diloco_features](./diloco_features/README.md)** - A paper-form reproduction study of asynchronous DiLoCo (Delayed Nesterov, DyLU) and Streaming DiLoCo against synchronous DiLoCo: a 34.4M Llama trained for 2B tokens on four workers, from scratch and from a pretrained checkpoint.
 
 ## Training Techniques
 
