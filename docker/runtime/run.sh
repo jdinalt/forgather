@@ -440,7 +440,11 @@ EOF
     # for the same reason. See docs/guides/multi-node-training.md for
     # the full rationale (the multi-node hang debug session is where
     # this shape of bug surfaces).
-    docker run -d \
+    #
+    # lib_docker_run_create removes a half-created container on failure
+    # and diagnoses GPU errors (see docker/_lib.sh).
+    lib_docker_run_create "./fgd --runtime recreate --gpus none" \
+        -d \
         --init \
         --name "${NAME}" \
         "${HOSTNAME_ARGS[@]}" \
@@ -455,7 +459,7 @@ EOF
         ${EXTRA_PORTS_FINAL} \
         ${EXTRA_MOUNTS} \
         "${IMAGE}" \
-        "${CMD_ARGS[@]}" > /dev/null
+        "${CMD_ARGS[@]}"
 
     echo "[run.sh] container started; waiting for the server..." >&2
     # 2 = the server exited (already explained); 1 = no token yet.

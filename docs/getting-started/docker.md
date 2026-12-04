@@ -983,6 +983,28 @@ identity in at build time; a second user needs to run
 `./fgd build` from their own account to produce their own image
 (the default tag includes their username, so the two coexist).
 
+**Container won't start: `failed to fulfil mount request: open /run/nvidia-persistenced/socket: no such file or directory`** (or another NVIDIA path).
+The host's NVIDIA CDI spec (`/var/run/cdi/nvidia.yaml` or
+`/etc/cdi/nvidia.yaml`) is stale. Docker's `--gpus` mounts every file
+that spec lists. After a driver upgrade, rollback or reinstall, the
+spec can name files that no longer exist: most often the
+`nvidia-persistenced` socket, which goes away when the upgrade stops
+that daemon. The toolkit's `nvidia-cdi-refresh` service normally
+regenerates the spec, but it fails if it runs while the driver and its
+libraries are mismatched mid-upgrade. Rebuilding the image doesn't
+help. Regenerate the spec on the host, then recreate the container:
+
+```bash
+sudo nvidia-ctk cdi generate --output=/var/run/cdi/nvidia.yaml
+./fgd recreate
+```
+
+For the persistence-daemon socket in particular,
+`sudo systemctl start nvidia-persistenced` also works. When
+`docker run` fails this way, `./fgd` detects it and prints these
+commands. If the host has no working NVIDIA driver (`nvidia-smi`
+fails), use `--gpus none` instead.
+
 **Multi-node hang or "no peer discovery."**
 mDNS doesn't traverse Docker bridge networks. Use
 `./fgd --runtime recreate --network host` (plus your other options)
@@ -1004,7 +1026,10 @@ agree and stay deliberately divergent on user identity:
   subcommand dispatch, persistent overrides loading. Also provides
   `lib_wait_for_entrypoint_remap`, which the runtime image's
   `--shell` path calls before `docker exec -u forgather` to defeat
-  the race against the entrypoint's `usermod`.
+  the race against the entrypoint's `usermod`. Both scripts create
+  their container through `lib_docker_run_create`, which removes a
+  half-created container when `docker run` fails and explains GPU
+  failures (no working driver vs. a stale NVIDIA CDI spec).
 - `docker/entrypoint.sh` — single entrypoint script used by both
   images. Branches on `FORGATHER_REPO` for the editable install, and
   the phase-1 PUID/PGID remap block is guarded on `id -u == 0` so
