@@ -754,6 +754,13 @@ export interface IpynbCell {
   outputs: Record<string, unknown>[];
 }
 
+/** One formula's result from ``POST /api/math/render``: exactly one of
+ *  ``svg`` / ``error`` is set. */
+export interface MathRenderResult {
+  svg?: string | null;
+  error?: string | null;
+}
+
 export interface DocsFile {
   path: string;
   kind: "markdown" | "ipynb";
@@ -2392,6 +2399,19 @@ export const api = {
     fetchJson<DocsSearchResult>(
       `/api/docs/search?q=${encodeURIComponent(q)}&limit=${limit}&mode=${mode}`,
     ),
+  renderMath: async (
+    items: { tex: string; display: boolean }[],
+  ): Promise<MathRenderResult[]> => {
+    const r = await fetch("/api/math/render", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ items }),
+    });
+    if (!r.ok) {
+      throw new ApiError(r.status, r.statusText, await readErrorDetail(r));
+    }
+    return ((await r.json()) as { results: MathRenderResult[] }).results;
+  },
   docsAssetUrl: (path: string): string =>
     `/api/docs/asset?path=${encodeURIComponent(path)}`,
   projectAssetUrl: (project_dir: string, asset: string): string =>

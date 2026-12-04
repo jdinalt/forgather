@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import ReactMarkdown from "react-markdown";
 import type { Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { remarkMathPlugins, withMath } from "../markdown-math";
 import rehypeSlug from "rehype-slug";
 
 import { api, DocsSearchHit, DocsSearchMode, IpynbCell } from "../api";
@@ -590,7 +591,7 @@ interface MarkdownProps {
 
 function DocMarkdown({ source, docDir, docPath, onNavigate, onEdit }: MarkdownProps) {
   const components = useMemo<Components>(
-    () => ({
+    () => withMath({
       img({ src, alt, ...rest }) {
         if (!src) return null;
         if (isExternalUrl(src)) {
@@ -717,7 +718,7 @@ function DocMarkdown({ source, docDir, docPath, onNavigate, onEdit }: MarkdownPr
 
   return (
     <ReactMarkdown
-      remarkPlugins={[remarkGfm]}
+      remarkPlugins={[remarkGfm, ...remarkMathPlugins]}
       rehypePlugins={[rehypeSlug]}
       components={components}
     >

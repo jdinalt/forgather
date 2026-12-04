@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import ReactMarkdown from "react-markdown";
 import type { Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { remarkMathPlugins, withMath } from "../markdown-math";
 import rehypeSlug from "rehype-slug";
 
 import { api } from "../api";
@@ -195,7 +196,7 @@ export function InfoPane({ project_dir, enabled, onOpenDoc, onEditFile }: Props)
   // markdown regenerate its child tree, which is what the
   // MutationObserver below watches — combined that produced an
   // infinite render loop and a wedged main thread.
-  const components: Components = useMemo(() => ({
+  const components: Components = useMemo(() => withMath({
     img({ src, alt, ...rest }) {
       if (!src) return null;
       const isAbsolute =
@@ -333,7 +334,7 @@ export function InfoPane({ project_dir, enabled, onOpenDoc, onEditFile }: Props)
     body = (
       <div className="info-pane-content">
         <ReactMarkdown
-          remarkPlugins={[remarkGfm]}
+          remarkPlugins={[remarkGfm, ...remarkMathPlugins]}
           rehypePlugins={[rehypeSlug]}
           components={components}
         >

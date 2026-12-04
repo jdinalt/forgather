@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { mathComponents, remarkMathPlugins } from "../markdown-math";
 
 import {
   GenerationParams,
@@ -375,7 +376,10 @@ export function InferenceCompletionPanel({ state, text, setText }: Props) {
             />
             <div className="inference-completion-markdown">
               {text ? (
-                <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                <ReactMarkdown
+                  remarkPlugins={[remarkGfm, ...remarkMathPlugins]}
+                  components={mathComponents}
+                >
                   {text}
                 </ReactMarkdown>
               ) : (

@@ -513,8 +513,24 @@ recoverable by reverse operation:
 
 Both the **Docs** view (`DocsPanel`) and the project tree's
 **Info** tab (`InfoPane`) render markdown with `react-markdown +
-remark-gfm + rehype-slug`. They share three behaviours worth
-calling out:
+remark-gfm + remark-math + rehype-slug`. They share four behaviours
+worth calling out:
+
+- **LaTeX math.** GitHub's math syntax renders: `$...$` inline,
+  `$$...$$` display, and fenced `math` blocks. Parsing happens in
+  the browser (`remark-math`, wrapped by `src/markdown-math.tsx`);
+  rendering happens on the server, where `math_render.py` turns
+  each formula into SVG with ziamath (pure Python, no browser
+  library, font or CDN). Every formula mounted together goes to
+  `POST /api/math/render` in one batched request, and the SVGs are
+  cached on both sides. The SVG is drawn in `currentColor` and
+  sized in `em`, so it follows the theme and the font size. As on
+  GitHub, a closing `$` followed by a digit does not close a
+  formula, so prose like "costs $5 and $10" stays text. A formula
+  that does not parse shows its source in the error colour, with
+  the parser's message as a tooltip (inline) or above it
+  (display). The same rendering is used by the agent thread and
+  the inference chat / completion views.
 
 - **Outline column.** A 220-px-wide nav rail to the left of the
   content lists every h1 / h2 / h3 by clicking the rendered DOM

@@ -15,7 +15,9 @@ editing to serve the docs -- pointing `mkdocs serve` at the file is enough.
 
 The webui's Docs view renders `docs/` directly and works offline / on remote
 servers without exposing an extra port. It is the right default for casual
-browsing.
+browsing. It also renders LaTeX math in GitHub's syntax (`$...$`, `$$...$$`,
+and fenced `math` blocks); the MkDocs site does not, and shows those
+formulas as raw source.
 
 MkDocs is the prettier rendered version: full-text search, theme styling,
 permalink anchors, embedded notebooks via `mkdocs-jupyter`, and rendered API

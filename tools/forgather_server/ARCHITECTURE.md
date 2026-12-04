@@ -803,6 +803,8 @@ tools/forgather_server/
 │                              #   CUDA_VISIBLE_DEVICES allow-list
 ├── gpu_policy.py              # Runtime per-GPU policy (disabled,
 │                              #   min_priority) — persisted
+├── math_render.py             # LaTeX -> inline SVG (ziamath) for markdown
+│                              #   math; length cap, timeout, memo cache
 ├── agent_profiles_store.py    # Saved agent connection profiles + active
 │                              #   selection (JSON, 0600); hot-swap revision
 ├── agent_tls.py               # Per-profile TLS verify, cert import (TOFU),
@@ -835,12 +837,14 @@ tools/forgather_server/
 │   │                          #   /api/config/dynamic-args
 │   ├── inference_proxy.py     # /api/inference/{health,models,completions,
 │   │                          #   chat/completions} — same-origin SSE proxy
+│   ├── math.py                # POST /api/math/render (batched formulas)
 │   ├── agent.py               # /api/agent/{status,message,approve,reject,
 │   │                          #   sessions} — SSE chat + approval gate
 │   └── generation_configs.py  # /api/generation-configs/{list,get,put,delete}
 └── webui/
     ├── package.json           # Vite, React, TypeScript, Monaco, viz-js,
-    │                          #   TanStack Query, react-markdown, remark-gfm
+    │                          #   TanStack Query, react-markdown, remark-gfm,
+    │                          #   remark-math
     ├── vite.config.ts         # dev-mode /api → :8765 proxy (REST + WS)
     └── src/
         ├── main.tsx           # React + QueryClientProvider bootstrap
@@ -855,6 +859,9 @@ tools/forgather_server/
         │                      #   streamCompletion / streamChatCompletion /
         │                      #   runCompletion / runChatCompletion +
         │                      #   shared SSE loop
+        ├── markdown-math.tsx  # remark-math plugins + withMath() component
+        │                      #   wrapper; batches formulas to
+        │                      #   /api/math/render and caches the SVGs
         ├── forgather-syntax.ts # Monaco Monarch tokenizer
         ├── file-languages.ts  # Extension -> Monaco language id;
         │                      #   plaintext fallback for unknown
