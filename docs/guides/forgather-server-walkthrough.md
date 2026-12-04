@@ -26,8 +26,8 @@ together.
 - Python 3.12+ and Node.js / npm. See
   [Installation](../getting-started/installation.md) for distro-specific
   install commands.
-- A local browser. If your training host is remote, you'll set up SSH
-  port forwarding in step 2.
+- A local browser. If your training host is remote, step 2 covers
+  reaching it over HTTPS or through an SSH tunnel.
 
 The whole walkthrough takes ~10–15 minutes once everything is
 installed, with most of that being the actual training run (~2 min on
@@ -47,6 +47,20 @@ for the full reference (CLI flags, env vars, runtime image for
 clusters, troubleshooting).
 
 ## 2. Start the server and connect
+
+With the Docker install, from the repo root on the host:
+
+```bash
+./fgd server
+```
+
+This starts the container if needed, runs the server inside it in the
+background, and prints a one-shot login URL
+(`http://127.0.0.1:8765/?token=…`). `./fgd logs -f` follows the
+server's log; `./fgd server stop` stops it.
+
+With a host install (or from a shell inside the container,
+`./fgd shell`), run the server directly:
 
 ```bash
 forgather server
@@ -85,8 +99,67 @@ the token or the password. The token sits at
 > `forgather train --schedule`, …) read the token file
 > automatically — you never paste it on the command line.
 
-If your training host is remote, set up SSH port forwarding on the remote
- — forwarding the canonical ports for the Forgather server,
+### Reaching a remote host
+
+By default the server listens on loopback only, so a browser on
+another machine can't reach it. There are two ways in: serve HTTPS on
+the network (TLS), or tunnel the ports over SSH.
+
+#### Over HTTPS (TLS)
+
+On the training host, create a local certificate authority and a
+server certificate, and turn TLS on:
+
+```bash
+./fgd tls-init                 # Docker install
+forgather tls init             # host install
+```
+
+The certificate covers the host's auto-detected names and LAN IPs; add
+any other name the browser will use with `--hostname NAME` / `--ip IP`.
+Then make the server listen on the network — in
+`~/.config/forgather/server/server_config.yaml`:
+
+```yaml
+args:
+  host: 0.0.0.0
+```
+
+and restart it (`./fgd server restart`, or stop and re-run `forgather
+server`). The banner then prints `https://` URLs; open
+`https://<training-host>:8765/` from the laptop and log in with the
+token or your password.
+
+The browser warns about the certificate until the laptop trusts the
+host's CA. Copy the CA certificate (public, no key) to the laptop and
+install it with your OS / browser's procedure — see
+[Trusting the CA from a browser](../operations/tls.md#trusting-the-ca-from-a-browser):
+
+```bash
+# From the laptop (works for Docker and host installs alike):
+scp <training-host>:.config/forgather/tls/ca/ca.crt forgather-ca.crt
+```
+
+The server still requires the token or password; TLS keeps them, and
+everything else, encrypted on the wire. The server refuses a
+non-loopback bind without TLS — that is what protects the token. To
+run `forgather` CLI commands from the laptop, point them at the server
+and trust its CA there:
+
+```bash
+forgather tls import-ca forgather-ca.crt
+export FORGATHER_SERVER_URL=https://<training-host>:8765
+export FORGATHER_SERVER_TOKEN=$(ssh <training-host> cat .config/forgather/server/auth_token)
+forgather job scheduler status
+```
+
+Multi-node clusters share one CA across hosts; see
+[TLS](../operations/tls.md#multi-node-cluster).
+
+#### Over an SSH tunnel
+
+No certificates needed: the server stays on loopback and SSH carries
+the traffic. Forwarding the canonical ports for the Forgather server,
 inference jobs, TensorBoard, and MkDocs all at once is convenient
 because every spawned tool lives at a known port:
 
@@ -102,7 +175,7 @@ ssh -L 8765:localhost:8765 \
     user@dev-host
 ```
 
-Then open <http://localhost:8765/> on the remote. The token printed
+Then open <http://localhost:8765/> on the laptop. The token printed
 on the remote console works as-is over the tunnel — paste it (or the
 full URL) into the laptop's browser. If you also want to run
 `forgather` CLI commands _from the laptop_ against the tunnelled
@@ -177,6 +250,10 @@ that link resolves transparently from the laptop. You now have these
 docs at <http://localhost:8000/> alongside the UI you're using.
 
 ![Jobs panel showing the running mkdocs job with its clickable URL](screenshots/03-mkdocs-job-card.png)
+
+The docs are built from source when the MkDocs job starts, so they may take
+a minute or so to become available; if the link shows an error, wait a
+moment and reload.
 
 ## 4. Find the Tiny Llama project
 
@@ -262,7 +339,17 @@ The submit modal exposes the config's dynamic args, requested GPU
 count, and priority. The default `v2.yaml` config is set up to use however
 many GPUs are assigned; if you have more than one GPU, change the **Requested GPUs** field to
 the number of GPUs to use (the config will adapt — single-GPU training still works, just
-without DDP). Leave the other fields at their defaults and submit.
+without DDP). Leave the other fields at their defaults, then scroll
+down and check that **Dataset source** reads **Local (in-process
+loader)** before you submit.
+
+> **Dataset source.** **Local** means the training process loads the
+> dataset itself. **Auto (cluster routing)** fetches examples through a
+> separate dataset server instead; it is disabled (*needs a dataset
+> server*) until one is running (**Datasets** view → **servers** tab),
+> and becomes the default once one is. If a job logs
+> `dataset_server … unreachable (…); retrying`, this field is the first
+> thing to check.
 
 ![Submit modal with v2.yaml's dynamic args and GPU=2](screenshots/09-submit-modal.png)
 

@@ -55,19 +55,20 @@ hosts, cluster JSON state, the latest TTY log from each peer, and
 docker run -d --init --gpus all --network host \
     -v /mnt/rust/aiassets:/mnt/rust/aiassets \
     forgather:latest \
-    forgather server -H 0.0.0.0 -p 8765 --cluster <name> --no-auth
+    forgather server -H 0.0.0.0 -p 8765 --cluster <name> --no-auth --insecure
 ```
 
 Or via helper:
 
 ```bash
-NETWORK=host CLUSTER=<name> NO_AUTH=1 docker/runtime/run.sh
+./fgd --runtime server --network host --cluster <name> --no-auth --insecure
 ```
 
-`NO_AUTH=1` disables the bearer-token gate — trusted-LAN only, used
-by the smoke test to avoid token-fetching across N containers.
+`--no-auth` disables the bearer-token gate — trusted-LAN only, used
+by the smoke test to avoid token-fetching across N containers. A
+non-loopback bind needs TLS or `--insecure` (plaintext, protected LAN
+only); see `docs/operations/tls.md` for TLS across nodes.
 
-Full Docker reference (every flag and env var on
-`docker/build`, `docker/run`, `docker/runtime/build.sh`,
-`docker/runtime/run.sh`; PUID/PGID remap rationale; persistent
-overrides; troubleshooting): `docs/getting-started/docker.md`.
+Full Docker reference (every `./fgd` command, flag and env var for
+both images; PUID/PGID remap rationale; persistent overrides;
+troubleshooting): `docs/getting-started/docker.md`.

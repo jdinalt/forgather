@@ -14,17 +14,12 @@ ssh -L 8765:localhost:8765 \
 # Install with Docker
 git clone https://github.com/jdinalt/forgather.git
 cd forgather
-docker/build                  # per-user dev image, bakes your host UID/GID in
-docker/run                    # interactive shell, --gpus all, ports forwarded
+./fgd build                  # per-user dev image, bakes your host UID/GID in
+./fgd server                 # starts the web UI server; prints a clickable logged-in URL
+                             #   e.g. http://127.0.0.1:8765/?token=4c4febdc07830cdd...
 
-# Inside the container:
-
-# Start the webui...
-forgather server
-
-# control-click on `http://localhost:8765/?token=4c4febdc07830cdd...` to connect with your browser
-
-# ...or use the CLI
+# ...or use the CLI, in a shell inside the container
+./fgd shell
 forgather --help
 cd examples/tutorials/tiny_llama
 forgather -t v2.yaml train
@@ -190,23 +185,26 @@ troubleshooting.
 ```bash
 git clone https://github.com/jdinalt/forgather.git
 cd forgather
-docker/build               # per-user CUDA dev image (~3 GB); bakes in your host UID/GID
-docker/build --cpu         # CPU-only build (~1.5 GB) for GPU-less hosts — pair with GPUS=none
-docker/run                 # interactive shell: --gpus all, $HOME bind-mounted, host networking
-GPUS=none docker/run       # hosts with no NVIDIA driver (must use this)
+./fgd build               # per-user CUDA dev image (~3 GB); bakes in your host UID/GID
+./fgd build --cpu         # CPU-only build (~1.5 GB) for GPU-less hosts — pair with --gpus none
+./fgd server              # start the container + web UI server; prints its URL
+./fgd shell               # interactive shell: --gpus all, $HOME bind-mounted, host networking
+# Hosts with no NVIDIA driver: pass --gpus none to the command that
+# creates the container (`./fgd server --gpus none`), or
+# `./fgd recreate --gpus none`.
 
-# Inside the container:
+# Inside the container (./fgd shell):
 forgather ls -r
 cd examples/tutorials/tiny_llama
 forgather -t v2.yaml train
 ```
 
-`docker/build` runs `./build-webui.sh` automatically so the server's
-SPA is ready; the container is long-lived (re-attach with `docker/run`,
-roll forward after a rebuild with `docker/run --recreate`). `--cpu`
+`./fgd build` runs `./build-webui.sh` automatically so the server's
+SPA is ready; the container is long-lived (open more shells with
+`./fgd shell`, roll forward after a rebuild with `./fgd recreate`). `--cpu`
 builds with the CPU-only PyTorch wheel from `download.pytorch.org/whl/cpu`
 (CLI/config sanity-checks only — CPU training is orders of magnitude
-slower). For `GPUS` / `NETWORK` / `EXTRA_MOUNTS` overrides, the
+slower). For container options (`--gpus`, `--network`, `--mount`, ...), the
 container lifecycle, networking, and the runtime image, see the
 [Docker images](docker.md) reference.
 

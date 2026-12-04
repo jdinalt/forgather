@@ -855,6 +855,15 @@ async function datasetServerProxyGet<T>(
   return r.json() as Promise<T>;
 }
 
+/** ``GET /api/cluster/dataset_routing`` — whether cluster ``auto``
+ *  dataset routing has anything to route to. ``has_servers`` is
+ *  ``false`` only when the cluster is confirmed to have no dataset
+ *  server configured; ``null`` means unknown. */
+export interface ClusterDatasetRouting {
+  has_servers: boolean | null;
+  detail: string;
+}
+
 /** Cluster-aggregated dataset_server entry. Tokens are stripped by
  *  the master before responding; this shape is safe for the browser. */
 export interface ClusterDatasetServer {
@@ -2295,6 +2304,10 @@ export const api = {
    *  a smaller payload for the Explore + Servers tabs. */
   getClusterDatasetServers: () =>
     fetchJson<ClusterDatasetServer[]>("/api/cluster/dataset_servers"),
+  /** Does ``auto`` routing have a dataset server to route to? Picks the
+   *  submit dialogs' default dataset source. */
+  getClusterDatasetRouting: () =>
+    fetchJson<ClusterDatasetRouting>("/api/cluster/dataset_routing"),
   /** Cluster-aggregated inference servers (master-polled + health-
    *  tracked). Includes ``auth_token`` per entry so the
    *  InferenceModelPanel can pin the bearer in the

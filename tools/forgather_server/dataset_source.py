@@ -37,6 +37,31 @@ class DatasetSourceError(ValueError):
     """Resolution failed (unknown id, server not running, etc.)."""
 
 
+def _check_auto_routable() -> None:
+    """Refuse ``auto`` when it provably has nothing to route to.
+
+    Without this, the job starts and the resilient client retries the
+    router's ``503`` forever — the router can't tell "warming up" from
+    "never configured", so it keeps saying "try again". Rejecting at
+    submit time turns an indefinite hang into an actionable 400.
+
+    Only a *confirmed* absence blocks: an unknown answer (non-master
+    node, master's first collect pass not done) lets the submit
+    through, and any configured server — healthy or not — counts, so
+    a transient outage is still ridden out by retrying.
+    """
+    from . import cluster, cluster_dataset_inventory
+
+    if not cluster.is_active():
+        raise DatasetSourceError(
+            "dataset source 'auto' (cluster routing) requires the server "
+            "to run in cluster mode. Use 'Local' (CLI: --dataset local) "
+            "or pick a specific dataset server."
+        )
+    if cluster_dataset_inventory.cluster_has_dataset_servers() is False:
+        raise DatasetSourceError(cluster_dataset_inventory.NO_DATASET_SERVERS_HINT)
+
+
 def resolve_to_env(
     source: Optional[Dict[str, Any]],
     *,
@@ -79,6 +104,7 @@ def resolve_to_env(
         # $FORGATHER_SERVER_TOKEN (or the bearer file) to talk to its
         # local forgather_server, which holds the upstream token in
         # the master inventory.
+        _check_auto_routable()
         return {"FORGATHER_DATASET_SERVER": "auto"}
     if kind != "server":
         raise DatasetSourceError(

@@ -43,7 +43,8 @@ def create_submit_parser(global_args):
         metavar="SOURCE",
         help=(
             "Dataset source: 'auto' (cluster routing), 'local' (in-process),\n"
-            "or 'server:<id>'. Unset = mode-aware (auto under cluster mode)."
+            "or 'server:<id>'. Unset = mode-aware: auto when the server is in\n"
+            "cluster mode and the cluster has a dataset server, else local."
         ),
     )
     parser.add_argument(

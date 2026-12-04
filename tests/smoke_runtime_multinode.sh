@@ -4,7 +4,8 @@
 # Steps:
 #   1. Build the runtime image on this host.
 #   2. Save the image and ssh-load it on the remote host.
-#   3. Start a server container on each host with --cluster and --no-auth.
+#   3. Start a server container on each host with --cluster, --no-auth and
+#      --insecure (plaintext HTTP; the test runs on a trusted LAN).
 #   4. Wait for the cluster to form (both members reachable).
 #   5. Submit a Tiny Llama v2 training run via `forgather cluster submit`
 #      across every reachable GPU.
@@ -210,7 +211,9 @@ docker rm -f "${LOCAL_CONTAINER}" 2>/dev/null || true
 ssh "${REMOTE}" "docker rm -f ${REMOTE_CONTAINER}" 2>/dev/null || true
 
 # Both containers run with --network host for mDNS multicast, --no-auth
-# for token-free CLI access, and a bind mount for the shared NFS path
+# for token-free CLI access, --insecure for plaintext HTTP on the
+# non-loopback bind (which the server otherwise refuses without TLS;
+# the test talks plain http:// and runs on a trusted LAN), and a bind mount for the shared NFS path
 # so the project_dir resolves identically on both peers. The state
 # volume is ephemeral (no persistent named volume) since this is a
 # smoke test; --rm-on-stop is achieved via the cleanup trap.
@@ -225,7 +228,7 @@ docker run -d \
     -e "PGID=$(id -g)" \
     -v /mnt/rust/aiassets:/mnt/rust/aiassets \
     "${IMAGE_TAG}" \
-    forgather server -H 0.0.0.0 -p "${SMOKE_PORT}" --cluster "${CLUSTER_NAME}" --no-auth \
+    forgather server -H 0.0.0.0 -p "${SMOKE_PORT}" --cluster "${CLUSTER_NAME}" --no-auth --insecure \
     >/dev/null
 
 ssh "${REMOTE}" "docker run -d \
@@ -239,7 +242,7 @@ ssh "${REMOTE}" "docker run -d \
     -e PGID=\$(id -g) \
     -v /mnt/rust/aiassets:/mnt/rust/aiassets \
     ${IMAGE_TAG} \
-    forgather server -H 0.0.0.0 -p ${SMOKE_PORT} --cluster ${CLUSTER_NAME} --no-auth" \
+    forgather server -H 0.0.0.0 -p ${SMOKE_PORT} --cluster ${CLUSTER_NAME} --no-auth --insecure" \
     >/dev/null
 
 # Cluster CLI inside the smoke containers needs to point at the

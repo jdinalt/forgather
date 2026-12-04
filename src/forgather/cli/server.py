@@ -2,7 +2,7 @@
 Forgather server command — launches the web frontend backend.
 """
 
-import subprocess
+import os
 import sys
 from pathlib import Path
 
@@ -20,10 +20,13 @@ def server_cmd(args):
         cmd_args.extend(args.remainder)
 
     print(f"Running: {' '.join(cmd_args)}")
-    print()
+    print(flush=True)
 
-    result = subprocess.run(cmd_args)
-    return result.returncode
+    # Replace this process rather than running the server as a child:
+    # the PID callers see (process managers, `docker stop`, `./fgd server
+    # stop`) is then the server's own, so signals reach it directly
+    # instead of orphaning it.
+    os.execv(sys.executable, cmd_args)
 
 
 def _get_server_script_path():

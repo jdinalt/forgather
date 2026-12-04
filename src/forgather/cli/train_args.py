@@ -71,8 +71,8 @@ def create_train_parser(global_args):
         help=(
             "Dataset source for the scheduled job: 'auto' (cluster routing),\n"
             "'local' (in-process loader), or 'server:<id>'. Unset = mode-aware\n"
-            "(auto when the server is in cluster mode, else local). Only\n"
-            "applies with --schedule."
+            "(auto when the server is in cluster mode and the cluster has a\n"
+            "dataset server, else local). Only applies with --schedule."
         ),
     )
     parser.add_argument(

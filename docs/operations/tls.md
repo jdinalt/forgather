@@ -40,6 +40,13 @@ forgather dataset-server start --local-only -H 0.0.0.0
 forgather inf server -H 0.0.0.0 -m output_models/my_model
 ```
 
+With the Docker dev image, `./fgd tls-init` runs `forgather tls init`
+in the container (it shares your home directory, so the state lands in
+the same `~/.config/forgather/tls/`); set `host: 0.0.0.0` under `args:`
+in `~/.config/forgather/server/server_config.yaml` and
+`./fgd server restart`. See
+[Docker images](../getting-started/docker.md#serving-https).
+
 `forgather tls init` auto-detects hostnames (`socket.gethostname()`,
 `socket.getfqdn()`) and LAN IPs (psutil), then mints a server cert
 whose Subject Alternative Names cover all of them. Pass extras with
@@ -597,7 +604,7 @@ ssh <forgather-host> 'forgather tls export-ca -o /tmp/forgather-ca.crt'
 scp <forgather-host>:/tmp/forgather-ca.crt .
 ```
 
-For containerized servers (`docker/runtime/run.sh`), the same cert
+For containerized servers (`./fgd --runtime server`), the same cert
 lives inside the state volume:
 
 ```bash
@@ -720,6 +727,12 @@ The runtime image (`docker/runtime/`) mounts a state volume at
 the same directory the TLS module uses, so any TLS state lives in
 the volume and persists across `docker rm`.
 
+The container's server listens on `0.0.0.0`, so it starts only with
+TLS state in place (one of the patterns below) or with
+`./fgd --runtime server --insecure` — plaintext, for a protected LAN.
+Without either, the server exits at startup; `./fgd` shows its log and
+the two options.
+
 Four deployment patterns:
 
 **0. Bake the TLS state into the image (recommended for clusters):**
@@ -732,7 +745,7 @@ every container that gets pulled from it already shares trust.
 
 ```bash
 # On the dev workstation where you've already run `forgather tls init`:
-TLS_BAKE_FROM_HOST=1 docker/runtime/build.sh forgather:cluster
+TLS_BAKE_FROM_HOST=1 ./fgd --runtime build forgather:cluster
 
 # Distribute to peers (private registry):
 docker tag forgather:cluster myregistry.lan/forgather:cluster
@@ -742,7 +755,7 @@ docker push myregistry.lan/forgather:cluster
 docker save forgather:cluster | ssh peer.lan 'docker load'
 
 # On each peer:
-IMAGE=forgather:cluster docker/runtime/run.sh --recreate
+./fgd --runtime recreate --image forgather:cluster
 ```
 
 Every peer container, on first start, copies the baked seed into its
@@ -763,7 +776,7 @@ Alternative bake sources:
 ```bash
 # Explicit path (e.g. CI workspace with a CA built specifically
 # for this build):
-TLS_BAKE_FROM_DIR=/path/to/tls-state docker/runtime/build.sh
+TLS_BAKE_FROM_DIR=/path/to/tls-state ./fgd --runtime build
 
 # Multi-build coordination: mint a CA once, bake the *same* CA into
 # multiple images (so independently-built images can still talk to
@@ -786,13 +799,25 @@ Three runtime-only patterns (no bake), in order of complexity:
 **1. Single-machine HTTPS bring-up (recommended for first-time users):**
 
 ```bash
-TLS_INIT=1 docker/runtime/run.sh --recreate
+./fgd --runtime recreate --tls-init
 ```
 
-`TLS_INIT=1` makes the container run `forgather tls init` on first
+`--tls-init` makes the container run `forgather tls init` on first
 start (no-op on subsequent starts — the cert is in the named volume
 already). The launcher detects TLS state and prints the
 `https://…?token=…` URL.
+
+For a container that already exists, provision TLS in place and
+restart the server:
+
+```bash
+./fgd --runtime tls-init           # forgather tls init in the container
+./fgd --runtime server restart
+```
+
+Under bridge networking (the runtime default) the container's own
+detected names aren't the ones a browser uses; `./fgd tls-init` adds
+this machine's hostname, and `--hostname` / `--ip` add more.
 
 To trust the container's CA from the host browser:
 
@@ -811,7 +836,7 @@ bind-mount your host config dir into the container so both share
 the same CA + cert:
 
 ```bash
-STATE_VOLUME=$HOME/.config/forgather docker/runtime/run.sh --recreate
+./fgd --runtime recreate --state-volume $HOME/.config/forgather
 ```
 
 The container sees the host's TLS state and serves HTTPS off the
@@ -843,14 +868,13 @@ forgather tls install --cert /tmp/peer-tls/server.crt \
 # it to land in the host's real config dir)
 
 # Launch the container reusing that state.
-CLUSTER=mycluster NETWORK=host \
-    STATE_VOLUME=$HOME/forgather-state \
-    docker/runtime/run.sh --recreate
+./fgd --runtime recreate --network host --cluster mycluster \
+    --state-volume $HOME/forgather-state
 ```
 
-> **`NO_AUTH=1` is independent of TLS.** Set both for the smoke-test
+> **`--no-auth` is independent of TLS.** Set both for the smoke-test
 > mode used by `tests/smoke_runtime_multinode.sh`; set neither for
-> a production-shape deployment. `TLS_INIT=1` + `NO_AUTH=1`
+> a production-shape deployment. `--tls-init` + `--no-auth`
 > together gives encrypted-transport-but-no-token-required, which
 > is the right tradeoff for a fully trusted LAN where peers can't
 > easily share tokens but can still benefit from preventing

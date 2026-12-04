@@ -893,16 +893,25 @@ def parse_dataset_source(spec):
     )
 
 
-def resolve_dataset_source(client, args):
+def resolve_dataset_source(client, args, *, local_when_no_servers=True):
     """Resolve ``--dataset`` into an ``EnqueueRequest.dataset_source`` dict.
 
     An explicit ``--dataset`` value always wins (including ``local``, the
     in-process loader). When ``--dataset`` is **unset**, the default is
     mode-aware, matching the webui Submit modal: ``auto`` (cluster routing)
-    when the forgather server is in cluster mode, otherwise local (``None``).
-    The cluster probe is best-effort — a failed/empty probe falls back to
-    local — and the chosen default is logged so the picked source is visible
-    to scripts. Raises ``ValueError`` on an invalid explicit value.
+    when the forgather server is in cluster mode *and* the cluster has a
+    dataset server to route to, otherwise local (``None``). A fresh install
+    runs in cluster mode with no dataset server, so the second check is what
+    keeps its first submit from being rejected. The cluster probe is
+    best-effort — a failed/empty probe falls back to local; a failed routing
+    probe keeps ``auto`` — and the chosen default is logged so the picked
+    source is visible to scripts. Raises ``ValueError`` on an invalid
+    explicit value.
+
+    ``local_when_no_servers=False`` keeps ``auto`` even with no dataset
+    server: for resuming an existing worker group, which must not change
+    data source behind the operator's back. The server then rejects the
+    submit with a hint, and the operator picks explicitly.
     """
     spec = getattr(args, "dataset", None)
     if spec:
@@ -915,8 +924,21 @@ def resolve_dataset_source(client, args):
     except Exception:
         in_cluster = False
     if in_cluster:
+        has_servers = None  # unknown -> auto
+        if local_when_no_servers:
+            try:
+                has_servers = client.cluster_dataset_routing().get("has_servers")
+            except Exception:
+                pass
         # Informational only → stderr, so it never pollutes the --json stdout
         # the launch handlers emit for agent/script consumption.
+        if has_servers is False:
+            print(
+                "dataset source: local — no dataset servers are configured "
+                "in this cluster (start one to use --dataset auto)",
+                file=sys.stderr,
+            )
+            return None
         print(
             "dataset source: auto (cluster routing) — server is in cluster "
             "mode; pass --dataset local to override",
@@ -1270,7 +1292,11 @@ def launch_resume(args, dynamic_args):
         return 1
     client = _orchestrator(args)
     try:
-        dataset_source = resolve_dataset_source(client, args)
+        # Resumed workers rejoin a running group: never quietly switch
+        # them to the local loader.
+        dataset_source = resolve_dataset_source(
+            client, args, local_when_no_servers=False
+        )
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1

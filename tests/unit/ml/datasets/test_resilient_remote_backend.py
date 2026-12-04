@@ -575,6 +575,35 @@ class TestClusterAutoRouting:
             assert attempts["n"] == 2  # one failed resolve + one successful
 
 
+class TestNeverConnectedHint:
+    """Retry warnings carry a 'switch to Local' hint until the first
+    successful load — a job that never reached its server is most likely
+    misconfigured (e.g. a new user's default 'auto' with no server)."""
+
+    def _warn(self, monkeypatch, caplog, wrapper):
+        from forgather.ml.datasets import resilient_remote_backend as rrb
+
+        monkeypatch.setattr(rrb.time, "sleep", lambda *_: None)
+        with caplog.at_level("WARNING", logger=rrb.logger.name):
+            wrapper._sleep_or_raise(DatasetServerUnreachable("boom"), 0, 0.0)
+        return caplog.text
+
+    def test_hint_before_first_load(self, monkeypatch, caplog):
+        w = ResilientRemoteBackend(
+            "", None, {"path": "x"}, resolver=lambda _id: ("http://h:1", None)
+        )
+        text = self._warn(monkeypatch, caplog, w)
+        assert "<auto: cluster router>" in text
+        assert "--dataset local" in text
+
+    def test_no_hint_after_first_load(self, monkeypatch, caplog):
+        w = ResilientRemoteBackend("http://h:1", None, {"path": "x"})
+        w._has_ever_loaded = True
+        text = self._warn(monkeypatch, caplog, w)
+        assert "boom" in text
+        assert "--dataset local" not in text
+
+
 class TestRouterResolverWire:
     """Direct tests of make_cluster_router_resolver against an httplib
     test server. Verifies the HTTP-level translation of 503/410 codes
@@ -661,7 +690,9 @@ class TestRouterResolverWire:
         )
         try:
             resolver = make_cluster_router_resolver(server_url=url, server_token=None)
-            with pytest.raises(DatasetServerUnreachable):
+            # The router's detail (why it can't route) is surfaced, not
+            # just the HTTP reason phrase.
+            with pytest.raises(DatasetServerUnreachable, match="warming up"):
                 resolver("local/stories")
         finally:
             stop()

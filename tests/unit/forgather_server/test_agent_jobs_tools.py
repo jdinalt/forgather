@@ -385,8 +385,10 @@ def test_run_train_defaults_one_gpu(monkeypatch):
 
 def test_run_train_default_dataset_is_auto_in_cluster_mode(monkeypatch):
     import forgather_server.cluster as cluster
+    import forgather_server.cluster_dataset_inventory as cdi
 
     monkeypatch.setattr(cluster, "self_identity", lambda: object())  # in cluster mode
+    monkeypatch.setattr(cdi, "cluster_has_dataset_servers", lambda: True)
     seen = {}
     monkeypatch.setattr(
         queue_ops, "validate_and_enqueue",
@@ -396,6 +398,25 @@ def test_run_train_default_dataset_is_auto_in_cluster_mode(monkeypatch):
     assert "--dataset auto" in prop.extra["command"]
     asyncio.run(prop.commit())
     assert seen["dataset_source"] == {"kind": "auto"}
+
+
+def test_run_train_default_dataset_is_local_without_dataset_servers(monkeypatch):
+    # Fresh install: cluster mode is on but no dataset server exists, so
+    # "auto" would be rejected at enqueue -> default to local instead.
+    import forgather_server.cluster as cluster
+    import forgather_server.cluster_dataset_inventory as cdi
+
+    monkeypatch.setattr(cluster, "self_identity", lambda: object())
+    monkeypatch.setattr(cdi, "cluster_has_dataset_servers", lambda: False)
+    seen = {}
+    monkeypatch.setattr(
+        queue_ops, "validate_and_enqueue",
+        lambda **kw: seen.update(kw) or _fake_item("training"),
+    )
+    prop = tools_jobs._run_train({"project_dir": "/p", "config_name": "c.yaml", "gpus": 1})
+    assert "--dataset local" in prop.extra["command"]
+    asyncio.run(prop.commit())
+    assert seen["dataset_source"] is None
 
 
 def test_run_train_infers_gpus_and_passes_priority_and_dataset(monkeypatch):

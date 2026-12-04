@@ -143,7 +143,7 @@ Otherwise, when torchrun gets killed, its worker subprocesses
 re-parent to PID 1, never get reaped, and pile up as zombies inside
 the container.
 
-The bundled `docker/run` passes `--init` for exactly this
+The dev container created by `./fgd` runs with `--init` for exactly this
 reason — Docker's `tini` becomes PID 1 and reaps orphans regardless
 of parentage. If you bring your own container, make sure either you
 add `--init` to the `docker run` invocation, or run a tini/dumb-init
@@ -153,8 +153,7 @@ To pick up the `--init` change on an existing forgather-dev
 container:
 
 ```bash
-docker/run --rm
-docker/run
+./fgd recreate
 ```
 
 That recreates the container; existing zombies vanish with the old
@@ -188,29 +187,34 @@ Three reasonable ways to get the server running on every node:
 run `forgather server` from each. Right when you're iterating on
 Forgather itself or already have host venvs everywhere.
 
-**2. Dev image (`docker/run`)** — long-lived dev container with
+**2. Dev image (`./fgd`)** — long-lived dev container with
 the host source bind-mounted. Fine for testing on your own
 machine; awkward to deploy to N nodes because each needs a host
 clone.
 
-**3. Runtime image (`docker/runtime/run.sh`)** — pre-built,
+**3. Runtime image (`./fgd --runtime`)** — pre-built,
 self-contained image baked from one commit. **The supported way
 to deploy a Forgather cluster**: build once, push or
 `docker save`/`load`, run identical copies on N nodes. The
 runtime image's `--cluster` plumbing is first-class — see
-[Docker images](../getting-started/docker.md) for the full env-var
-surface. Quick start:
+[Docker images](../getting-started/docker.md) for all of its
+options. Quick start:
 
 ```bash
-NETWORK=host CLUSTER=lab docker/runtime/run.sh
+./fgd --runtime server --network host --cluster lab --insecure
 # Or for testing on a trusted LAN with no token gate:
-NETWORK=host CLUSTER=lab NO_AUTH=1 docker/runtime/run.sh
+./fgd --runtime server --network host --cluster lab --no-auth --insecure
 ```
 
-`NETWORK=host` is **required** for multi-node — mDNS multicast
-doesn't traverse Docker bridge networks. `NO_AUTH=1` skips the
-bearer-token gate so cluster CLIs across N containers don't have
-to fetch tokens; trusted-LAN only.
+`--network host` is **required** for multi-node — mDNS multicast
+doesn't traverse Docker bridge networks. The server listens on the
+network, which it refuses without TLS: `--insecure` opts into
+plaintext on a protected LAN; for an untrusted network, give every
+node a certificate from one CA instead (see
+[TLS](../operations/tls.md#multi-node-cluster) — the runtime image can
+carry it baked in). `--no-auth` skips the bearer-token gate so cluster
+CLIs across N containers don't have to fetch tokens; trusted-LAN
+only.
 
 For an end-to-end script that builds, deploys, runs, verifies, and
 tears down a multi-node test against the runtime image, see
@@ -257,7 +261,7 @@ forgather server -H 0.0.0.0 --cluster lab \
 addresses you want advertised.
 
 You can also use `--network host` on the docker run command (the
-default in `docker/run`) so the container shares the host's
+default for the dev container `./fgd` creates) so the container shares the host's
 network stack and address advertisement Just Works.
 
 ### Optional: network probe
@@ -892,5 +896,5 @@ loop) are independently useful.
   is the multi-node counterpart.
 - **[Docker images](../getting-started/docker.md)** — full reference
   for the dev and runtime images, including the multi-node
-  CLUSTER/NO_AUTH env-var surface on the runtime image and the
+  `--cluster` / `--no-auth` options on the runtime image and the
   `--init` / HEALTHCHECK plumbing.

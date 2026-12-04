@@ -1,5 +1,5 @@
 #!/bin/bash
-# Shared scaffolding for the Forgather run scripts (docker/run and
+# Shared scaffolding for the per-image scripts behind ./fgd (docker/run and
 # docker/runtime/run.sh). NOT a standalone script — sourced by the
 # wrappers via `. "$(dirname "${BASH_SOURCE[0]}")/_lib.sh"` (or with
 # the appropriate relative path).

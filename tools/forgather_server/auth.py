@@ -111,6 +111,11 @@ _PEER_ALLOWED_PATHS = frozenset(
         "/api/cluster/dataset_inventory",
         "/api/cluster/dataset_servers",
         "/api/cluster/dataset_router/resolve",
+        # "Does auto routing have anything to route to?" — a boolean
+        # plus a hint string, no tokens. Non-master nodes proxy it to
+        # master; the submit dialogs and CLI pick their default
+        # dataset source from it.
+        "/api/cluster/dataset_routing",
         # Inference-server inventory: each peer's local list of
         # inference servers (JobRecord-spawned), including bearer
         # tokens. Master aggregator polls every ~10s. Same cluster-

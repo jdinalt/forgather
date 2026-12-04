@@ -380,6 +380,7 @@ class FakeClient:
         known=None,
         cluster_self=None,
         cluster_self_raises=False,
+        has_dataset_servers=None,
     ):
         self._servers = servers or []
         self._jobs = jobs or []
@@ -389,6 +390,7 @@ class FakeClient:
         self._known = known or {"workers": []}
         self._cluster_self = cluster_self
         self._cluster_self_raises = cluster_self_raises
+        self._has_dataset_servers = has_dataset_servers
         self.enqueued = []
         self.base = "http://fake-orch:8765"
 
@@ -397,6 +399,9 @@ class FakeClient:
         if self._cluster_self_raises:
             raise RuntimeError("cluster probe failed")
         return self._cluster_self
+
+    def cluster_dataset_routing(self):
+        return {"has_servers": self._has_dataset_servers, "detail": ""}
 
     def diloco_known_workers(self, base):
         return self._known
@@ -700,6 +705,40 @@ class TestResolveDatasetSource:
         # Informational message goes to stderr, never stdout (keeps --json clean).
         assert "auto (cluster routing)" in cap.err
         assert cap.out == ""
+
+    def test_unset_defaults_to_local_without_dataset_servers(self, capsys):
+        # Fresh install: cluster mode on, no dataset server -> local.
+        client = FakeClient(
+            cluster_self={"node_id": "n1", "is_master": True},
+            has_dataset_servers=False,
+        )
+        assert (
+            orch.resolve_dataset_source(client, argparse.Namespace(dataset=None))
+            is None
+        )
+        cap = capsys.readouterr()
+        assert "no dataset servers" in cap.err
+        assert cap.out == ""
+
+    def test_resume_never_downgrades_to_local(self):
+        # Resuming a running group must not quietly switch its data source;
+        # with no servers the submit is rejected server-side instead.
+        client = FakeClient(
+            cluster_self={"node_id": "n1"}, has_dataset_servers=False
+        )
+        assert orch.resolve_dataset_source(
+            client,
+            argparse.Namespace(dataset=None),
+            local_when_no_servers=False,
+        ) == {"kind": "auto"}
+
+    def test_unset_keeps_auto_when_servers_exist(self):
+        client = FakeClient(
+            cluster_self={"node_id": "n1"}, has_dataset_servers=True
+        )
+        assert orch.resolve_dataset_source(
+            client, argparse.Namespace(dataset=None)
+        ) == {"kind": "auto"}
 
     def test_unset_defaults_to_local_in_standalone(self):
         client = FakeClient(cluster_self=None)  # standalone

@@ -500,6 +500,15 @@ class ServerClient:
         """
         return self._get("/cluster/dataset_inventory").json()
 
+    def cluster_dataset_routing(self):
+        """Whether cluster ``auto`` dataset routing has anything to route to.
+
+        Returns ``{has_servers: bool|None, detail: str}``; ``has_servers``
+        is ``False`` only when the cluster is confirmed to have no dataset
+        server configured.
+        """
+        return self._get("/cluster/dataset_routing").json()
+
     def cluster_dataset_resolve(self, dataset_id):
         """Ask the master's router which server it would pick for ``path``.
 

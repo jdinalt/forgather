@@ -128,17 +128,12 @@ ssh -L 8765:localhost:8765 \
 # Install with Docker
 git clone https://github.com/jdinalt/forgather.git
 cd forgather
-docker/build                  # generic image; works for any host user
-docker/run                    # interactive shell, --gpus all, ports forwarded
+./fgd build                  # build the image (bakes in your host UID/GID)
+./fgd server                 # starts the web UI server; prints a clickable logged-in URL
+                             #   e.g. http://127.0.0.1:8765/?token=4c4febdc07830cdd...
 
-# Inside the container:
-
-# Start the webui...
-forgather server
-
-# control-click on `http://localhost:8765/?token=4c4febdc07830cdd...` to connect with your browser
-
-# ...or use the CLI
+# ...or use the CLI, in a shell inside the container
+./fgd shell
 forgather --help
 cd examples/tutorials/tiny_llama
 forgather -t v2.yaml train

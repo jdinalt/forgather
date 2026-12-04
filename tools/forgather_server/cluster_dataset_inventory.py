@@ -308,6 +308,14 @@ REFRESH_INTERVAL_SECONDS = 60.0
 
 # Per-call HTTP timeouts.
 PEER_TIMEOUT_SECONDS = 5.0
+#: How long a node must have been master before an empty inventory may
+#: be reported as "no dataset servers configured" (``has_any_server`` →
+#: False). A freshly started or newly elected master knows its peers
+#: only once peer-pull confirms them (members discovered any other way
+#: start unreachable), so its first collect passes can miss servers that
+#: do exist. Covers the membership tick, the unreachable sweep window,
+#: and a collect interval.
+NO_SERVERS_CONFIRM_GRACE_SECONDS = 30.0
 HEALTH_TIMEOUT_SECONDS = 5.0
 DATASETS_TIMEOUT_SECONDS = 10.0
 
@@ -380,6 +388,10 @@ class MasterInventory:
         self._last_servers_collect_ts: Optional[float] = None
         self._last_health_pass_ts: Optional[float] = None
         self._last_dataset_pass_ts: Optional[float] = None
+        # True when the latest collect pass heard from every known peer
+        # (no unreachable member, no failed fetch). Only such a pass can
+        # confirm "no dataset servers" — a missed peer may host one.
+        self._last_collect_complete: bool = False
         # Set once the master has observed at least one healthy server
         # via a successful dataset-refresh pass. Resets to False on
         # role transition. ``is_warmed_up()`` gates on this so a
@@ -409,6 +421,7 @@ class MasterInventory:
                 self._servers = {}
                 self._master_become_ts = time.time()
                 self._last_servers_collect_ts = None
+                self._last_collect_complete = False
                 self._last_health_pass_ts = None
                 self._last_dataset_pass_ts = None
                 self._ever_observed_healthy = False
@@ -419,6 +432,7 @@ class MasterInventory:
                 self._servers = {}
                 self._master_become_ts = None
                 self._last_servers_collect_ts = None
+                self._last_collect_complete = False
                 self._last_health_pass_ts = None
                 self._last_dataset_pass_ts = None
                 self._ever_observed_healthy = False
@@ -433,10 +447,17 @@ class MasterInventory:
 
     # ----- server set merge -----
 
-    def merge_servers(self, fresh: Dict[str, MasterServerEntry]) -> None:
+    def merge_servers(
+        self, fresh: Dict[str, MasterServerEntry], *, complete: bool = True
+    ) -> None:
         """Replace the server set, preserving health + content for
-        servers that survived the round."""
+        servers that survived the round.
+
+        ``complete`` records whether the pass heard from every known
+        peer; see :meth:`has_any_server`.
+        """
         with self._lock:
+            self._last_collect_complete = complete
             merged: Dict[str, MasterServerEntry] = {}
             for sid, new_entry in fresh.items():
                 old = self._servers.get(sid)
@@ -627,6 +648,39 @@ class MasterInventory:
                 "server_count": len(self._servers),
             }
 
+    def has_any_server(self) -> Optional[bool]:
+        """Whether the cluster has *any* dataset_server configured.
+
+        Distinguishes "nobody set one up" (``False``) from "one exists
+        but may be down right now" (``True``) — the two cases need
+        opposite handling: the first should steer the operator to the
+        local loader, the second is a transient outage that ``auto``
+        routing rides out by retrying.
+
+        * ``True`` — the inventory holds at least one server (healthy
+          or not), or a healthy one was observed earlier this tenure.
+        * ``False`` — confirmed none: the latest collect pass heard from
+          every known peer and found nothing, and this node has been
+          master for at least ``NO_SERVERS_CONFIRM_GRACE_SECONDS``.
+        * ``None`` — unknown: not master, no collect pass yet, the
+          last pass missed a peer, or still inside the grace period.
+        """
+        with self._lock:
+            if self._master_become_ts is None:
+                return None
+            if self._servers or self._ever_observed_healthy:
+                return True
+            if self._last_servers_collect_ts is None:
+                return None
+            if not self._last_collect_complete:
+                return None
+            if (
+                time.time() - self._master_become_ts
+                < NO_SERVERS_CONFIRM_GRACE_SECONDS
+            ):
+                return None
+            return False
+
     def resolve(self, dataset_id: str) -> Optional[MasterServerEntry]:
         """Pick a healthy server for the given ``dataset_id``.
 
@@ -714,6 +768,40 @@ class MasterInventory:
 master_inventory = MasterInventory()
 
 
+def cluster_has_dataset_servers() -> Optional[bool]:
+    """Best local answer to "does ``auto`` routing have anything to
+    route to?" — see :meth:`MasterInventory.has_any_server`.
+
+    This node's own servers (live JobRecords + registry entries) are
+    checked first so a server started a moment ago counts before the
+    master's next collect tick picks it up. On a non-master node with
+    no local servers the answer is ``None`` (unknown) — callers must
+    treat that as "don't block", since only the master holds the
+    cluster-wide view. ``/api/cluster/dataset_routing`` proxies to the
+    master for callers that can afford the round trip.
+
+    Reads JobRecords and the registry from disk — async callers should
+    run it via ``asyncio.to_thread``.
+    """
+    if local_servers():
+        return True
+    # The inventory's cached master flag lags a role change by up to a
+    # loop tick; a node that just lost the role must not keep answering
+    # from its stale (possibly empty) inventory.
+    if not cluster.is_self_master():
+        return None
+    return master_inventory.has_any_server()
+
+
+NO_DATASET_SERVERS_HINT = (
+    "No dataset servers are configured in this cluster, so 'auto' "
+    "(cluster routing) has nothing to route to. Set the dataset source "
+    "to 'Local' in the submit dialog (CLI: --dataset local) to load the "
+    "dataset in-process, or start a dataset server first "
+    "(Datasets -> Servers in the webui, or `forgather dataset-server start`)."
+)
+
+
 # ----- conversion helpers -----
 
 
@@ -757,11 +845,12 @@ def _local_server_from_dict(raw: Dict[str, Any]) -> Optional[LocalServer]:
 
 async def _fetch_peer_servers(
     client: httpx.AsyncClient, member: cluster.MemberInfo
-) -> List[LocalServer]:
+) -> Optional[List[LocalServer]]:
     """Pull ``/api/cluster/dataset_servers_local`` from one peer.
 
-    Returns an empty list on any error; the master tolerates partial
-    failures and re-tries on the next collect tick.
+    Returns ``None`` on any error (so the collect pass can tell "peer
+    has no servers" from "didn't hear from the peer"); the master
+    tolerates partial failures and re-tries on the next collect tick.
     """
     scheme = "https" if getattr(member, "tls", False) else "http"
     url = (
@@ -772,22 +861,22 @@ async def _fetch_peer_servers(
         r = await client.get(url, timeout=PEER_TIMEOUT_SECONDS)
     except (httpx.HTTPError, OSError) as e:
         log.debug("dataset_servers_local fetch failed: %s -> %s", member.hostname, e)
-        return []
+        return None
     if r.status_code != 200:
         log.debug(
             "dataset_servers_local non-200: %s status=%d",
             member.hostname,
             r.status_code,
         )
-        return []
+        return None
     try:
         body = r.json()
     except ValueError:
         log.debug("dataset_servers_local non-JSON from %s", member.hostname)
-        return []
+        return None
     raw_servers = body.get("servers") if isinstance(body, dict) else None
     if not isinstance(raw_servers, list):
-        return []
+        return None
     out: List[LocalServer] = []
     for raw in raw_servers:
         if not isinstance(raw, dict):
@@ -812,22 +901,23 @@ async def _collect_servers_tick(client: httpx.AsyncClient) -> None:
     for s in local_servers():
         fresh.setdefault(s.server_id, _to_master_entry(s))
     # Fan out to peers (excluding self).
-    peers = [
-        m
-        for m in cluster.members()
-        if m.node_id != self_id.node_id and m.reachable and m.address
-    ]
+    others = [m for m in cluster.members() if m.node_id != self_id.node_id]
+    peers = [m for m in others if m.reachable and m.address]
+    # A pass is complete only if it heard from every known peer —
+    # an unreachable member or a failed fetch may be hiding a server.
+    complete = len(peers) == len(others)
     if peers:
         results = await asyncio.gather(
             *[_fetch_peer_servers(client, m) for m in peers],
             return_exceptions=True,
         )
         for r in results:
-            if isinstance(r, BaseException):
+            if r is None or isinstance(r, BaseException):
+                complete = False
                 continue
             for s in r:
                 fresh.setdefault(s.server_id, _to_master_entry(s))
-    master_inventory.merge_servers(fresh)
+    master_inventory.merge_servers(fresh, complete=complete)
 
 
 def _verify_for_entry(entry: MasterServerEntry) -> object:
@@ -1196,6 +1286,7 @@ def _reset_master_state_for_tests() -> None:
         master_inventory._servers = {}
         master_inventory._master_become_ts = None
         master_inventory._last_servers_collect_ts = None
+        master_inventory._last_collect_complete = False
         master_inventory._last_health_pass_ts = None
         master_inventory._last_dataset_pass_ts = None
         master_inventory._ever_observed_healthy = False
