@@ -759,6 +759,8 @@ export interface IpynbCell {
 export interface MathRenderResult {
   svg?: string | null;
   error?: string | null;
+  /** The failure was caused by load (timeout, busy), not the formula. */
+  retryable?: boolean;
 }
 
 export interface DocsFile {

@@ -803,8 +803,10 @@ tools/forgather_server/
 │                              #   CUDA_VISIBLE_DEVICES allow-list
 ├── gpu_policy.py              # Runtime per-GPU policy (disabled,
 │                              #   min_priority) — persisted
-├── math_render.py             # LaTeX -> inline SVG (ziamath) for markdown
-│                              #   math; length cap, timeout, memo cache
+├── math_render.py             # LaTeX -> inline SVG for markdown math:
+│                              #   worker pool, timeout + kill, memo cache
+├── math_worker.py             # Render subprocess: ziamath, nesting/size
+│                              #   limits, SVG allowlist
 ├── agent_profiles_store.py    # Saved agent connection profiles + active
 │                              #   selection (JSON, 0600); hot-swap revision
 ├── agent_tls.py               # Per-profile TLS verify, cert import (TOFU),
