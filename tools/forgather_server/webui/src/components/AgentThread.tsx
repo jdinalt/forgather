@@ -6,6 +6,7 @@ import { useEffect, useMemo, useRef } from "react";
 import ReactMarkdown from "react-markdown";
 import type { Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { remarkMathPlugins, withMath } from "../markdown-math";
 
 import { AgentController } from "../useAgent";
 import { AgentActionCard } from "./AgentActionCard";
@@ -138,7 +139,7 @@ export function AgentThread({ agent, compact, onOpenFull, onOpenDoc, repoRoot }:
   // fabricated https://host:port/docs/... URL that 404s and loses the
   // conversation on Back.)
   const mdComponents = useMemo<Components>(
-    () => ({
+    () => withMath({
       a({ href, children, ...rest }) {
         if (!href) return <a {...rest}>{children}</a>;
         const doc = docAbsPath(href, repoRoot);
@@ -220,7 +221,7 @@ export function AgentThread({ agent, compact, onOpenFull, onOpenDoc, repoRoot }:
           return (
             <div key={it.id} className="agent-msg assistant">
               <ReactMarkdown
-                remarkPlugins={[remarkGfm, remarkDocPaths]}
+                remarkPlugins={[remarkGfm, ...remarkMathPlugins, remarkDocPaths]}
                 components={mdComponents}
                 urlTransform={(url) => url}
               >

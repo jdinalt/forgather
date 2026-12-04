@@ -25,6 +25,7 @@ from .routes import generation_configs as generation_configs_routes
 from .routes import gpus as gpus_routes
 from .routes import inference_proxy as inference_proxy_routes
 from .routes import jobs as jobs_routes
+from .routes import math as math_routes
 from .routes import models as models_routes
 from .routes import projects as projects_routes
 from .routes import queue as queue_routes
@@ -267,6 +268,7 @@ def create_app() -> FastAPI:
     app.include_router(gpus_routes.router, prefix="/api")
     app.include_router(inference_proxy_routes.router, prefix="/api")
     app.include_router(jobs_routes.router, prefix="/api")
+    app.include_router(math_routes.router, prefix="/api")
     app.include_router(models_routes.router, prefix="/api")
     app.include_router(queue_routes.router, prefix="/api")
     app.include_router(services_routes.router, prefix="/api")

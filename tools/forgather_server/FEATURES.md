@@ -513,8 +513,36 @@ recoverable by reverse operation:
 
 Both the **Docs** view (`DocsPanel`) and the project tree's
 **Info** tab (`InfoPane`) render markdown with `react-markdown +
-remark-gfm + rehype-slug`. They share three behaviours worth
-calling out:
+remark-gfm + remark-math + rehype-slug`. They share four behaviours
+worth calling out:
+
+- **LaTeX math.** GitHub's math syntax renders: `$...$` inline,
+  `$$...$$` display, and fenced `math` blocks. A `$$...$$` that is
+  a paragraph on its own is a centred block; one inside a sentence
+  renders display-style in line. `\(...\)` and `\[...\]` are not
+  recognized. Like GitHub, a single-`$` formula may not start or
+  end with whitespace, and no formula closes on a `$` followed by
+  a digit, so prose such as "costs $5 and $10" or "set $HOME and
+  $PATH" stays text.
+
+  Parsing happens in the browser (`remark-math` plus the rules
+  above, in `src/markdown-math.tsx`). Rendering happens on the
+  server: `math_render.py` sends each formula to a pool of two
+  `math_worker.py` processes, which render SVG with ziamath (pure
+  Python; no browser library, font or CDN). Every formula mounted
+  together goes to `POST /api/math/render` in one batched request,
+  and results are cached on both sides. The SVG is drawn in
+  `currentColor` and sized in `em`, so it follows the theme and the
+  font size; the worker allowlists its elements and attributes.
+
+  Limits: 5000 characters, nesting depth 10 (ziamath's layout time
+  doubles with each level), 5 s per formula (the worker is killed
+  and replaced on overrun), and 20 s of rendering per request.
+  Timeouts and other load-related failures are not cached, and the
+  page retries them. A formula that fails shows its source in the
+  error colour, with the reason as a tooltip (inline) or above it
+  (display). The same rendering is used by the agent thread and
+  the inference chat / completion views.
 
 - **Outline column.** A 220-px-wide nav rail to the left of the
   content lists every h1 / h2 / h3 by clicking the rendered DOM

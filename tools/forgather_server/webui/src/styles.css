@@ -6545,3 +6545,44 @@ li.config.selected button.link:hover {
   word-break: break-word;
   overflow-x: auto;
 }
+
+/* LaTeX math in markdown surfaces (src/markdown-math.tsx). The SVG itself
+   is sized in em and drawn in currentColor, so only layout lives here. */
+.fg-math-svg {
+  display: inline-block;
+  overflow: visible;
+}
+.fg-math-display {
+  display: block;
+  margin: 0.8em 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  text-align: center;
+}
+.fg-math-display .fg-math-svg {
+  max-width: none;
+}
+.fg-math-pending {
+  color: var(--fg-muted);
+  font-family: monospace;
+}
+.fg-math-error {
+  color: var(--err);
+  cursor: help;
+}
+.fg-math-failed {
+  text-align: left;
+  border: 1px solid var(--err);
+  background: var(--err-bg);
+  border-radius: 4px;
+  padding: 0.5em 0.75em;
+}
+.fg-math-error-head {
+  color: var(--err);
+  font-size: 0.9em;
+  margin-bottom: 0.3em;
+}
+.fg-math-failed .fg-math-source {
+  margin: 0;
+  white-space: pre-wrap;
+}

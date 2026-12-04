@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { mathComponents, remarkMathPlugins } from "../markdown-math";
 
 import { useDemoMode } from "../demoMode";
 import {
@@ -1239,7 +1240,10 @@ function Message({
               </pre>
             ) : null}
             {msg.content ? (
-              <ReactMarkdown remarkPlugins={[remarkGfm]}>
+              <ReactMarkdown
+                remarkPlugins={[remarkGfm, ...remarkMathPlugins]}
+                components={mathComponents}
+              >
                 {msg.content}
               </ReactMarkdown>
             ) : msg.reasoning ? null : (

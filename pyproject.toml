@@ -87,6 +87,10 @@ dependencies = [
     "anthropic ~= 2.16.0",
     # Inter-node mTLS (certificate generation and verification).
     "cryptography ~= 51.0.0",
+    # Server-side LaTeX -> SVG for math in the webui's markdown views
+    # (tools/forgather_server/math_render.py). Pure Python; pulls in
+    # latex2mathml and ziafont. 0.x, so patch releases only.
+    "ziamath ~= 0.13.0",
     "pytest >= 7.0.0",
     "pytest-cov >= 4.0.0",
     "pytest-mock >= 3.10.0",
