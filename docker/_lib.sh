@@ -90,76 +90,121 @@ lib_ensure_running() {
 # -------- create the container, diagnosing failures --------
 # Usage: lib_docker_run_create <retry-cmd> <docker run args...>
 #
-# Runs ``docker run <args>`` (stdout discarded). On failure, prints
-# docker's error, ``docker rm -f``s ${NAME}, prints a hint, and exits
-# with docker's status. <retry-cmd> is the fgd command line to suggest
-# for a CPU-only retry (e.g. "./fgd up --gpus none").
+# Runs ``docker run <args>`` (stdout discarded; stderr streamed live,
+# so image-pull progress and warnings still show). On failure,
+# ``docker rm -f``s the half-created ${NAME}, prints a hint for GPU
+# errors, and exits with docker's status. <retry-cmd> is the fgd
+# command line to suggest for a CPU-only retry (e.g.
+# "./fgd recreate --gpus none").
 #
 # Why the cleanup: ``docker run -d`` can fail AFTER docker has
 # registered the container (GPU errors surface at task-create time).
 # A leftover would be ``docker start``ed by the next invocation with
-# its original, broken create-time options.
+# its original, broken create-time options. A name conflict is the
+# exception: then ${NAME} is someone else's (possibly running)
+# container and is left alone.
 #
-# Why the diagnosis: with --gpus, the NVIDIA runtime injects the
-# devices, libraries and sockets listed in the host's CDI spec
-# (/var/run/cdi/nvidia.yaml or /etc/cdi/nvidia.yaml). That spec is a
-# snapshot taken when it was generated. After a driver upgrade,
-# rollback or reinstall it can name files that no longer exist --
-# typically /run/nvidia-persistenced/socket, which disappears when
-# the upgrade stops nvidia-persistenced -- and every GPU container on
-# the host then fails with "failed to fulfil mount request: open
-# <path>: no such file or directory". The toolkit's
-# nvidia-cdi-refresh service normally regenerates the spec, but it
-# gives up if it runs while the driver and its libraries mismatch
-# mid-upgrade. Nothing about the image is wrong, so rebuilding and
-# recreating doesn't help; the spec must be regenerated on the host.
+# Why the diagnosis: recent Docker releases resolve ``--gpus`` through
+# the host's NVIDIA CDI spec (/etc/cdi/nvidia.yaml or
+# /var/run/cdi/nvidia.yaml) and inject the devices, libraries and
+# sockets it lists. The spec is a snapshot taken when it was
+# generated. After a driver upgrade, rollback or reinstall it can name
+# files that no longer exist -- typically
+# /run/nvidia-persistenced/socket, which disappears when the upgrade
+# stops nvidia-persistenced -- and every ``--gpus`` container on the
+# host then fails with "failed to fulfil mount request: open <path>:
+# no such file or directory". The toolkit's nvidia-cdi-refresh service
+# normally regenerates the spec, but it gives up if it runs while the
+# driver and its libraries mismatch mid-upgrade (and its .path
+# watcher then stays failed). Nothing about the image is wrong, so
+# rebuilding and recreating doesn't help; the spec must be
+# regenerated on the host.
 lib_docker_run_create() {
     local retry_cmd="$1"
     shift
-    local err_file rc
-    err_file="$(mktemp)"
-    set +e
-    docker run "$@" > /dev/null 2> "${err_file}"
-    rc=$?
-    set -e
+    local tag="[${0##*/}]" err rc=0
+    # Show docker's stderr as it arrives while keeping a copy for the
+    # diagnosis below (no temp file to leak on Ctrl-C). Not
+    # ``tee /dev/stderr``: on Linux that reopens the target and
+    # truncates it when stderr is redirected to a file.
+    local line
+    err="$(
+        set +e
+        docker run "$@" 2>&1 > /dev/null | while IFS= read -r line || [[ -n "${line}" ]]; do
+            printf '%s\n' "${line}" >&2
+            printf '%s\n' "${line}"
+        done
+        exit "${PIPESTATUS[0]}"
+    )" || rc=$?
     if [[ "${rc}" -eq 0 ]]; then
-        cat "${err_file}" >&2  # pass through warnings
-        rm -f "${err_file}"
         return 0
     fi
 
-    local tag="[${0##*/}]" err
-    err="$(cat "${err_file}")"
-    rm -f "${err_file}"
-    printf '%s\n' "${err}" >&2
+    if grep -q 'is already in use by container' <<< "${err}"; then
+        echo "${tag} docker run failed (exit ${rc}): a container named ${NAME} already exists; leaving it alone" >&2
+        exit "${rc}"
+    fi
     echo "${tag} docker run failed (exit ${rc}); removing partially-created container" >&2
     docker rm -f "${NAME}" > /dev/null 2>&1 || true
 
-    if [[ "${GPUS:-all}" == "none" ]] \
-        || ! grep -qiE 'nvidia|cdi|gpu|device driver' <<< "${err}"; then
+    # Only GPU-injection failures get a hint; match docker's / the
+    # toolkit's own messages rather than bare words like "nvidia",
+    # which can appear in an image or mount path.
+    if [[ "${GPUS:-all}" == "none" ]] || ! grep -qE \
+        'failed to fulfil mount request|CDI|could not select device driver|nvidia-container|nvidia-persistenced' \
+        <<< "${err}"; then
         exit "${rc}"
     fi
 
-    if ! nvidia-smi -L > /dev/null 2>&1; then
+    # The checks below inspect this machine; they mean nothing for a
+    # remote daemon.
+    if [[ -n "${DOCKER_HOST:-}" && "${DOCKER_HOST}" != unix://* ]]; then
+        echo "${tag} hint: GPU setup failed on the Docker host (${DOCKER_HOST})." >&2
+        echo "${tag}   See Troubleshooting in docs/getting-started/docker.md," >&2
+        echo "${tag}   or run without GPUs: ${retry_cmd}" >&2
+        exit "${rc}"
+    fi
+
+    if ! timeout 20 nvidia-smi -L > /dev/null 2>&1; then
         echo "${tag} hint: the host's NVIDIA driver isn't working (nvidia-smi fails)." >&2
-        echo "${tag}   Fix the driver, or run without GPUs: ${retry_cmd}" >&2
+        echo "${tag}   Fix the driver (a reboot often does, after an upgrade)," >&2
+        echo "${tag}   or run without GPUs: ${retry_cmd}" >&2
         exit "${rc}"
     fi
 
-    # The driver works, so the GPU error is in how the NVIDIA runtime
-    # describes it to containers: almost always a stale CDI spec.
-    local spec=/var/run/cdi/nvidia.yaml
-    if [[ ! -f "${spec}" && -f /etc/cdi/nvidia.yaml ]]; then
-        spec=/etc/cdi/nvidia.yaml
+    if grep -q 'could not select device driver' <<< "${err}" \
+        || ! command -v nvidia-ctk > /dev/null 2>&1; then
+        echo "${tag} hint: the driver works, but Docker can't hand GPUs to containers:" >&2
+        echo "${tag}   the NVIDIA Container Toolkit is missing or not configured. Install" >&2
+        echo "${tag}   nvidia-container-toolkit, then on the host:" >&2
+        echo "${tag}     sudo nvidia-ctk runtime configure --runtime=docker" >&2
+        echo "${tag}     sudo systemctl restart docker" >&2
+        echo "${tag}   Or run without GPUs: ${retry_cmd}" >&2
+        exit "${rc}"
     fi
-    echo "${tag} hint: nvidia-smi works on the host, so this is most likely a stale" >&2
-    echo "${tag}   NVIDIA CDI spec (${spec}) -- common after a driver upgrade or" >&2
-    echo "${tag}   rollback. Regenerate it on the host, then retry:" >&2
-    echo "${tag}     sudo nvidia-ctk cdi generate --output=${spec}" >&2
-    echo "${tag}   (A reboot also regenerates it: nvidia-cdi-refresh runs at boot.)" >&2
+
+    # Driver and toolkit are present, so the spec is stale or missing.
+    local spec specs=()
+    for spec in /etc/cdi/nvidia.yaml /var/run/cdi/nvidia.yaml; do
+        [[ -f "${spec}" ]] && specs+=("${spec}")
+    done
+    if (( ${#specs[@]} )); then
+        echo "${tag} hint: nvidia-smi works, so the NVIDIA CDI spec (${specs[*]}) is most" >&2
+        echo "${tag}   likely stale -- common after a driver upgrade or rollback." >&2
+    else
+        echo "${tag} hint: nvidia-smi works, but there is no NVIDIA CDI spec" >&2
+        echo "${tag}   (/etc/cdi/nvidia.yaml or /var/run/cdi/nvidia.yaml)." >&2
+    fi
+    echo "${tag}   Regenerate it on the host, then retry:" >&2
+    if systemctl cat nvidia-cdi-refresh.service > /dev/null 2>&1; then
+        echo "${tag}     sudo systemctl restart nvidia-cdi-refresh.service nvidia-cdi-refresh.path" >&2
+        echo "${tag}   (this also re-arms the watcher that refreshes it on driver changes;" >&2
+        echo "${tag}   a reboot works too). Without that service:" >&2
+    fi
+    echo "${tag}     sudo nvidia-ctk cdi generate --output=${specs[0]:-/var/run/cdi/nvidia.yaml}" >&2
     if grep -q 'nvidia-persistenced' <<< "${err}"; then
-        echo "${tag}   (Or restart the persistence daemon whose socket the spec names:" >&2
-        echo "${tag}     sudo systemctl start nvidia-persistenced)" >&2
+        echo "${tag}   Or restart the persistence daemon whose socket the spec names:" >&2
+        echo "${tag}     sudo systemctl start nvidia-persistenced" >&2
     fi
     echo "${tag}   To run without GPUs instead: ${retry_cmd}" >&2
     exit "${rc}"

@@ -984,35 +984,42 @@ identity in at build time; a second user needs to run
 (the default tag includes their username, so the two coexist).
 
 **Container won't start: `failed to fulfil mount request: open /run/nvidia-persistenced/socket: no such file or directory`** (or another NVIDIA path).
-The host's NVIDIA CDI spec (`/var/run/cdi/nvidia.yaml` or
-`/etc/cdi/nvidia.yaml`) is stale. Docker's `--gpus` mounts every file
-that spec lists. After a driver upgrade, rollback or reinstall, the
-spec can name files that no longer exist: most often the
-`nvidia-persistenced` socket, which goes away when the upgrade stops
-that daemon. The toolkit's `nvidia-cdi-refresh` service normally
-regenerates the spec, but it fails if it runs while the driver and its
-libraries are mismatched mid-upgrade. Rebuilding the image doesn't
-help. Regenerate the spec on the host, then recreate the container:
+The host's NVIDIA CDI spec (`/etc/cdi/nvidia.yaml` or
+`/var/run/cdi/nvidia.yaml`) is stale. Recent Docker releases resolve
+`--gpus` through that spec and mount every file it lists. After a
+driver upgrade, rollback or reinstall, the spec can name files that no
+longer exist: most often the `nvidia-persistenced` socket, which goes
+away when the upgrade stops that daemon. The toolkit's
+`nvidia-cdi-refresh` service normally regenerates the spec, but it
+fails if it runs while the driver and its libraries are mismatched
+mid-upgrade, and its file watcher (`nvidia-cdi-refresh.path`) then
+stays failed. Rebuilding the image doesn't help. Regenerate the spec
+on the host, then recreate the container:
 
 ```bash
-sudo nvidia-ctk cdi generate --output=/var/run/cdi/nvidia.yaml
-./fgd recreate
+sudo systemctl restart nvidia-cdi-refresh.service nvidia-cdi-refresh.path
+./fgd recreate              # or: ./fgd --runtime recreate
 ```
 
-A reboot also works, because `nvidia-cdi-refresh` regenerates the spec
-at boot, before Docker starts. For the persistence-daemon socket in
-particular, `sudo systemctl start nvidia-persistenced` also works.
+Restarting both units also re-arms the watcher for the next driver
+change. On hosts without that service, run
+`sudo nvidia-ctk cdi generate --output=<spec path>` instead. A reboot
+also works, because `nvidia-cdi-refresh` runs at boot, before Docker
+starts. For the persistence-daemon socket in particular,
+`sudo systemctl start nvidia-persistenced` also works.
 
-Containers started with `--runtime=nvidia` instead of `--gpus` use the
-toolkit's legacy mode, which works out the mounts from the live driver
-on every start, so a stale spec doesn't affect them. That's why other
-GPU containers on the same host can keep working while this one fails.
-Both modes use the host's driver libraries (`libcuda`, NVML), so both
-fail while the host driver itself is broken (`nvidia-smi` reports
-"Driver/library version mismatch"); a reboot fixes that. When
-`docker run` fails this way, `./fgd` detects it and prints these
-commands. If the host has no working NVIDIA driver (`nvidia-smi`
-fails), use `--gpus none` instead.
+When `docker run` fails with a GPU error, `./fgd` prints the matching
+fix: these commands for a stale or missing spec, install steps when
+the NVIDIA Container Toolkit is missing, and `--gpus none` when the
+host's NVIDIA driver isn't working (`nvidia-smi` fails).
+
+Containers started with `--runtime=nvidia` instead of `--gpus` compute
+their mounts from the live driver at each start, so a stale spec
+doesn't affect them. That's why other GPU containers on the same host
+can keep working while this one fails. Both approaches use the host's
+driver libraries (`libcuda`, NVML), so both fail while the host driver
+itself is broken (`nvidia-smi` reports "Driver/library version
+mismatch"); a reboot fixes that.
 
 **Multi-node hang or "no peer discovery."**
 mDNS doesn't traverse Docker bridge networks. Use
@@ -1038,7 +1045,8 @@ agree and stay deliberately divergent on user identity:
   the race against the entrypoint's `usermod`. Both scripts create
   their container through `lib_docker_run_create`, which removes a
   half-created container when `docker run` fails and explains GPU
-  failures (no working driver vs. a stale NVIDIA CDI spec).
+  failures (no working driver, missing NVIDIA Container Toolkit, or a
+  stale NVIDIA CDI spec).
 - `docker/entrypoint.sh` — single entrypoint script used by both
   images. Branches on `FORGATHER_REPO` for the editable install, and
   the phase-1 PUID/PGID remap block is guarded on `id -u == 0` so
