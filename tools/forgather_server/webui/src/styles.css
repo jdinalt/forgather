@@ -6586,3 +6586,136 @@ li.config.selected button.link:hover {
   margin: 0;
   white-space: pre-wrap;
 }
+
+/* ---------------------------------------------------------------------
+ * Fenced code blocks in markdown surfaces (markdown-code.tsx).
+ *
+ * The block's padding lives on the <code>, not the <pre>, so every point
+ * inside the visible box is over the code's own text box: a drag that
+ * starts in the padding selects code instead of resolving to the
+ * paragraph above. `width: max-content; min-width: 100%` lets long lines
+ * scroll horizontally without losing the right-hand padding.
+ * ------------------------------------------------------------------- */
+.md-code-block {
+  position: relative;
+  margin: 0.8em 0;
+}
+.md-code-block > pre {
+  margin: 0;
+  padding: 0;
+}
+.md-code-block > pre > code {
+  display: block;
+  width: max-content;
+  min-width: 100%;
+  padding: 10px 14px;
+  box-sizing: border-box;
+}
+/* While a drag that started inside a code block is in progress, nothing
+ * outside that block is selectable (CodeBlock's onMouseDown). */
+body.md-code-selecting,
+body.md-code-selecting * {
+  user-select: none;
+}
+body.md-code-selecting .md-code-block[data-selecting] > pre,
+body.md-code-selecting .md-code-block[data-selecting] > pre * {
+  user-select: text;
+}
+.md-code-copy {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  padding: 2px 8px;
+  font-size: 11px;
+  line-height: 16px;
+  background: var(--bg-alt);
+  color: var(--fg-muted);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  cursor: pointer;
+  user-select: none;
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+.md-code-block:hover .md-code-copy,
+.md-code-copy:focus-visible,
+.md-code-copy.ok,
+.md-code-copy.fail {
+  opacity: 1;
+}
+.md-code-copy:hover {
+  background: var(--border);
+  color: var(--fg);
+}
+.md-code-copy.ok {
+  color: #89d185;
+}
+.md-code-copy.fail {
+  color: var(--err);
+}
+@media (hover: none) {
+  .md-code-copy {
+    opacity: 1;
+  }
+}
+
+/* Syntax-highlight token colours (highlight.js classes), following the
+ * VS Code Dark+ palette the Monaco editor uses. */
+.hljs-comment,
+.hljs-quote {
+  color: #6a9955;
+}
+.hljs-keyword,
+.hljs-literal,
+.hljs-symbol,
+.hljs-name,
+.hljs-selector-tag,
+.hljs-template-tag {
+  color: #569cd6;
+}
+.hljs-built_in,
+.hljs-type,
+.hljs-class .hljs-title,
+.hljs-title.class_ {
+  color: #4ec9b0;
+}
+.hljs-string,
+.hljs-regexp,
+.hljs-addition,
+.hljs-meta .hljs-string {
+  color: #ce9178;
+}
+.hljs-number {
+  color: #b5cea8;
+}
+.hljs-title,
+.hljs-title.function_,
+.hljs-section {
+  color: #dcdcaa;
+}
+.hljs-attr,
+.hljs-attribute,
+.hljs-variable,
+.hljs-template-variable,
+.hljs-params,
+.hljs-selector-attr,
+.hljs-selector-class,
+.hljs-selector-id {
+  color: #9cdcfe;
+}
+.hljs-meta,
+.hljs-meta .hljs-keyword {
+  color: #c586c0;
+}
+.hljs-deletion {
+  color: #f48771;
+}
+.hljs-emphasis {
+  font-style: italic;
+}
+.hljs-strong {
+  font-weight: bold;
+}
+.hljs-link {
+  text-decoration: underline;
+}

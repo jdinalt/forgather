@@ -4,9 +4,19 @@ import ReactMarkdown from "react-markdown";
 import type { Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { remarkMathPlugins, withMath } from "../markdown-math";
+import {
+  rehypeCodeHighlight,
+  useLatestCallback,
+  withCodeBlocks,
+} from "../markdown-code";
 import rehypeSlug from "rehype-slug";
 
 import { api } from "../api";
+import { ContextMenu } from "./ContextMenu";
+
+// Module-level so ReactMarkdown sees the same plugin lists every render.
+const REMARK_PLUGINS = [remarkGfm, ...remarkMathPlugins];
+const REHYPE_PLUGINS = [rehypeSlug, rehypeCodeHighlight];
 
 /** Entry in the outline. Same shape as DocsPanel's. */
 interface TocEntry {
@@ -82,13 +92,26 @@ function resolveAbsolute(projectDir: string, href: string): string | null {
   return joinAndNormalize(projectDir, clean);
 }
 
-export function InfoPane({ project_dir, enabled, onOpenDoc, onEditFile }: Props) {
+export function InfoPane({
+  project_dir,
+  enabled,
+  onOpenDoc: onOpenDocProp,
+  onEditFile: onEditFileProp,
+}: Props) {
+  // Stable wrappers: the parent passes fresh closures on most renders,
+  // and any change in ``components`` identity below remounts every
+  // link and code block, dropping the user's text selection.
+  const onOpenDoc = useLatestCallback(onOpenDocProp);
+  const onEditFile = useLatestCallback(onEditFileProp);
+  // Right-click menu over the rendered README ("Edit README.md").
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const readmeQ = useQuery({
     queryKey: ["project-readme", project_dir],
     queryFn: () => api.projectReadme(project_dir),
     enabled,
     retry: false,
   });
+  const readmePath = `${project_dir.replace(/\/+$/, "")}/README.md`;
 
   // Outline / TOC. Same extraction pattern DocsPanel uses: query
   // the rendered DOM after the markdown commits, since rehype-slug
@@ -196,7 +219,7 @@ export function InfoPane({ project_dir, enabled, onOpenDoc, onEditFile }: Props)
   // markdown regenerate its child tree, which is what the
   // MutationObserver below watches — combined that produced an
   // infinite render loop and a wedged main thread.
-  const components: Components = useMemo(() => withMath({
+  const components: Components = useMemo(() => withMath(withCodeBlocks({
     img({ src, alt, ...rest }) {
       if (!src) return null;
       const isAbsolute =
@@ -297,7 +320,7 @@ export function InfoPane({ project_dir, enabled, onOpenDoc, onEditFile }: Props)
       }
       return <a {...rest}>{children}</a>;
     },
-  }), [project_dir, onOpenDoc, onEditFile]);
+  })), [project_dir, onOpenDoc, onEditFile]);
 
   // The TOC rides on the same flex shell pattern as DocsPanel's
   // ``.docs-pane-split`` — outline column on the left, scrollable
@@ -334,8 +357,8 @@ export function InfoPane({ project_dir, enabled, onOpenDoc, onEditFile }: Props)
     body = (
       <div className="info-pane-content">
         <ReactMarkdown
-          remarkPlugins={[remarkGfm, ...remarkMathPlugins]}
-          rehypePlugins={[rehypeSlug]}
+          remarkPlugins={REMARK_PLUGINS}
+          rehypePlugins={REHYPE_PLUGINS}
           components={components}
         >
           {readmeQ.data ?? ""}
@@ -370,9 +393,36 @@ export function InfoPane({ project_dir, enabled, onOpenDoc, onEditFile }: Props)
           </ul>
         </nav>
       )}
-      <div className="info-pane" ref={bodyRef} onScroll={onScroll}>
+      <div
+        className="info-pane"
+        ref={bodyRef}
+        onScroll={onScroll}
+        onContextMenu={(e) => {
+          // Same gesture as the Docs view: right-click the rendered
+          // README to open it in the editor. Only over the README
+          // itself (not the loading / error states), and only when
+          // the host can open files.
+          const target = e.target as HTMLElement;
+          if (onEditFile && readmeQ.data != null && target.closest(".info-pane-content")) {
+            e.preventDefault();
+            setMenu({ x: e.clientX, y: e.clientY });
+          }
+        }}
+      >
         {body}
       </div>
+      {menu && onEditFile && (
+        <ContextMenu x={menu.x} y={menu.y} onClose={() => setMenu(null)}>
+          <button
+            onClick={() => {
+              onEditFile(readmePath);
+              setMenu(null);
+            }}
+          >
+            Edit "README.md"
+          </button>
+        </ContextMenu>
+      )}
     </div>
   );
 }

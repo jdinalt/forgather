@@ -846,7 +846,8 @@ tools/forgather_server/
 └── webui/
     ├── package.json           # Vite, React, TypeScript, Monaco, viz-js,
     │                          #   TanStack Query, react-markdown, remark-gfm,
-    │                          #   remark-math
+    │                          #   remark-math, rehype-highlight (lowlight /
+    │                          #   highlight.js)
     ├── vite.config.ts         # dev-mode /api → :8765 proxy (REST + WS)
     └── src/
         ├── main.tsx           # React + QueryClientProvider bootstrap
@@ -864,6 +865,12 @@ tools/forgather_server/
         ├── markdown-math.tsx  # remark-math plugins + withMath() component
         │                      #   wrapper; batches formulas to
         │                      #   /api/math/render and caches the SVGs
+        ├── markdown-code.tsx  # Fenced code blocks: rehype-highlight
+        │                      #   config, CodeBlock (Copy button, drag
+        │                      #   selection kept in the block),
+        │                      #   withCodeBlocks(), useLatestCallback()
+        ├── clipboard.ts       # copyText(): navigator.clipboard with an
+        │                      #   execCommand fallback for plain HTTP
         ├── forgather-syntax.ts # Monaco Monarch tokenizer
         ├── file-languages.ts  # Extension -> Monaco language id;
         │                      #   plaintext fallback for unknown

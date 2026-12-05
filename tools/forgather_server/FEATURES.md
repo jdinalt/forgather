@@ -513,8 +513,8 @@ recoverable by reverse operation:
 
 Both the **Docs** view (`DocsPanel`) and the project tree's
 **Info** tab (`InfoPane`) render markdown with `react-markdown +
-remark-gfm + remark-math + rehype-slug`. They share four behaviours
-worth calling out:
+remark-gfm + remark-math + rehype-slug + rehype-highlight`. They share
+these behaviours:
 
 - **LaTeX math.** GitHub's math syntax renders: `$...$` inline,
   `$$...$$` display, and fenced `math` blocks. A `$$...$$` that is
@@ -544,6 +544,27 @@ worth calling out:
   (display). The same rendering is used by the agent thread and
   the inference chat / completion views.
 
+- **Code blocks.** Fenced blocks that name a language are syntax
+  highlighted in the browser (rehype-highlight / highlight.js: the
+  common language set plus `dockerfile`, with `jinja` / `jinja2` / `j2`
+  mapped to the Django grammar); token colours follow the Monaco
+  editor's Dark+ theme. Untagged fences stay plain. Each block has a
+  **Copy** button in its upper-right corner (shown on hover) that
+  copies the block's text, falling back to `execCommand("copy")` when
+  the page is served over plain HTTP. A drag selection that starts in
+  a code block stays inside it: while the button is held, everything
+  else on the page is `user-select: none`. Code blocks, highlighting
+  and Copy are in `src/markdown-code.tsx` and are shared with the
+  agent thread and the inference chat / completion views.
+- **Stable rendering.** The react-markdown `components` map is
+  memoized on the document's paths only; callbacks from the host go
+  through stable wrappers (`useLatestCallback`). A new map identity
+  would remount every link and code block and drop the reader's text
+  selection whenever an unrelated part of the app re-rendered.
+- **Right-click → Edit.** Right-clicking the rendered document opens a
+  menu with `Edit "<file name>"`, which opens the markdown source in
+  the editor: the current doc in the Docs view, the project's
+  `README.md` in the Info tab.
 - **Outline column.** A 220-px-wide nav rail to the left of the
   content lists every h1 / h2 / h3 by clicking the rendered DOM
   for `id`-stamped headings (rehype-slug stamps them) and

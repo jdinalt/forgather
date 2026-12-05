@@ -242,19 +242,18 @@ def show_main_help():
 def parse_args(args=None):
     """Parse arguments with dynamic subcommand handling."""
     # Special handling for commands that have flag conflicts with global args
-    # - 'inf' command: --interactive/-i conflicts with global interactive mode
+    # - 'inf' command: -p/-t/-i conflict with global -p/-t/-i
     # - 'convert' command: -t conflicts with global --config-template
     args_list = args if args is not None else sys.argv[1:]
 
     # Track which flags to restore and workarounds needed
-    inf_interactive_workaround = False
     convert_t_workaround = False
     convert_original_args = None  # Save original args for convert command
     finalize_t_workaround = False
     finalize_original_args = None  # Save original args for finalize command
     server_original_args = None  # Save original args for server command
+    inf_original_args = None  # Save original args for 'inf server|client'
     dataset_server_original_args = None  # Save original args for dataset-server
-    removed_flags = []
 
     # The subcommand is the first positional token (after any leading global
     # options). Gate EVERY per-command carve-out below on it, so a positional
@@ -265,27 +264,17 @@ def parse_args(args=None):
     _sub_idx = _subcommand_token_index(args_list)
     _sub = args_list[_sub_idx] if _sub_idx is not None else None
 
-    # Handle 'inf' command with --interactive/-i
+    # 'inf server|client' forwards everything after the action verbatim:
+    # the inference scripts' -p (--port), -t (--chat-template) and
+    # -i (--interactive) collide with the global -p/-t/-i, and the global
+    # parser's parse_known_args would otherwise consume them (silently
+    # turning `-p 8199` into --project-dir). Global options still work
+    # before `inf` (e.g. `forgather -p proj inf server ...`).
     if _sub == "inf":
-        inf_idx = _sub_idx
-        remaining_after_inf = args_list[inf_idx + 1 :]
-        if "--interactive" in remaining_after_inf or "-i" in remaining_after_inf:
-            inf_interactive_workaround = True
-            args_for_global = args_list.copy()
-            if "--interactive" in remaining_after_inf:
-                args_for_global.remove("--interactive")
-                removed_flags.append(
-                    (
-                        "--interactive",
-                        inf_idx + remaining_after_inf.index("--interactive") + 1,
-                    )
-                )
-            if "-i" in remaining_after_inf:
-                args_for_global.remove("-i")
-                removed_flags.append(
-                    ("-i", inf_idx + remaining_after_inf.index("-i") + 1)
-                )
-            args_list = args_for_global
+        after_inf = args_list[_sub_idx + 1 :]
+        if after_inf and after_inf[0] in ("server", "client"):
+            inf_original_args = after_inf[1:]
+            args_list = args_list[: _sub_idx + 2]
 
     # Handle 'convert' command with -t
     # Save original args for convert, then remove -t to prevent global parser from consuming it
@@ -355,29 +344,8 @@ def parse_args(args=None):
     # Parse global args with potentially modified args_list
     global_args, remaining_args = parse_global_args(args_list)
 
-    # Restore removed flags to remaining_args
-    if removed_flags:
-        # Sort by position to restore in correct order
-        removed_flags.sort(key=lambda x: x[1])
-        # Find the subcommand in remaining_args to know where to insert
-        subcommand = None
-        if remaining_args:
-            subcommand = remaining_args[0]
-
-        if subcommand in ["inf", "convert"]:
-            subcommand_idx = remaining_args.index(subcommand)
-            # Insert flags after the subcommand (and after any positional arg for inf)
-            insert_pos = (
-                subcommand_idx + 2
-                if subcommand == "inf" and len(remaining_args) > subcommand_idx + 1
-                else subcommand_idx + 1
-            )
-            for flag, _ in removed_flags:
-                remaining_args.insert(insert_pos, flag)
-                insert_pos += 1
-
-    # Handle interactive mode (but skip if it was the inf command workaround)
-    if global_args.interactive and not inf_interactive_workaround:
+    # Handle interactive mode
+    if global_args.interactive:
         from .interactive import interactive_main
 
         interactive_main(global_args.project_dir)
@@ -467,6 +435,8 @@ def parse_args(args=None):
             sub_args.extra = ds_extra
         else:
             sub_args = subcommand_parser.parse_args(subcommand_args)
+            if subcommand == "inf" and inf_original_args is not None:
+                sub_args.remainder = inf_original_args
     except SystemExit:
         # argparse calls sys.exit on help or error - let it through
         raise

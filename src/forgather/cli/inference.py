@@ -177,7 +177,12 @@ def _enqueue_inference(args, remainder, local_fallback=False):
             "examples:\n"
             "  forgather inf server -m ./out/model            # background (scheduler)\n"
             "  forgather inf server -m ./out/model --local-only   # foreground here\n"
+            "  forgather inf server -c -m output_models/v2    # latest training checkpoint\n"
             "  forgather inf server -m a=./m1 -m b=./m2        # multi-model\n"
+            "\n"
+            "--local-only forwards the remaining arguments to\n"
+            "tools/inference_server/server.py, which accepts further options\n"
+            "(e.g. -d/--device); see `python tools/inference_server/server.py --help`.\n"
         ),
     )
 
@@ -217,26 +222,36 @@ def _enqueue_inference(args, remainder, local_fallback=False):
             "inference. Requests dispatch by OpenAI 'model' field."
         ),
     )
+    # Short options and the -c form mirror tools/inference_server/server.py,
+    # so a command line works the same with and without --local-only.
     model.add_argument(
         "-p", "--port", type=int, default=8137, help="Bind port (default: 8137)."
     )
     model.add_argument(
-        "--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)."
+        "-H", "--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)."
     )
     model.add_argument(
-        "--dtype", default="bfloat16", help="Model dtype (default: bfloat16)."
+        "-T", "--dtype", default="bfloat16", help="Model dtype (default: bfloat16)."
     )
     model.add_argument(
+        "-c",
         "--from-checkpoint",
-        action=argparse.BooleanOptionalAction,
+        nargs="?",
+        const=True,
         default=False,
-        help="Load from a training checkpoint dir rather than a finalized model.",
+        metavar="CHECKPOINT",
+        help=(
+            "Load weights from a training checkpoint instead of a finalized "
+            "(from_pretrained) model. Bare -c loads the newest checkpoint "
+            "under the model dir; -c PATH loads that checkpoint "
+            "(single-model only)."
+        ),
     )
     model.add_argument(
         "--checkpoint-path",
         default=None,
         metavar="PATH",
-        help="Explicit checkpoint path (single-model; implies --from-checkpoint).",
+        help="Same as -c PATH (single-model; implies --from-checkpoint).",
     )
     model.add_argument(
         "--compile", action="store_true", help="torch.compile the model(s)."
@@ -258,6 +273,7 @@ def _enqueue_inference(args, remainder, local_fallback=False):
         help="Multi-model: keep all models GPU-resident (no CPU swap).",
     )
     model.add_argument(
+        "-a",
         "--attn-implementation",
         default=None,
         metavar="IMPL",
@@ -270,12 +286,24 @@ def _enqueue_inference(args, remainder, local_fallback=False):
         help="KV-cache implementation (e.g. static, dynamic).",
     )
     model.add_argument(
+        "-t",
         "--chat-template",
         default=None,
         metavar="PATH|NAME",
         help="Override the chat template used to format requests.",
     )
     sub = p.parse_args(remainder)
+    # -c PATH is the foreground server's spelling of --checkpoint-path.
+    if isinstance(sub.from_checkpoint, str):
+        if sub.checkpoint_path and sub.checkpoint_path != sub.from_checkpoint:
+            print(
+                "error: -c/--from-checkpoint PATH and --checkpoint-path disagree",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+        sub.checkpoint_path = sub.from_checkpoint
+    if sub.checkpoint_path:
+        sub.from_checkpoint = True
 
     # Parse -m args into name/path specs. ``NAME=PATH`` or bare ``PATH``.
     models_list = []

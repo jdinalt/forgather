@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { mathComponents, remarkMathPlugins } from "../markdown-math";
+import { remarkMathPlugins } from "../markdown-math";
+import { defaultMarkdownComponents, rehypeCodeHighlight } from "../markdown-code";
 
 import {
   GenerationParams,
@@ -12,6 +13,8 @@ import {
 import { persistGet, persistSet } from "../persist";
 import { DragHandle } from "./DragHandle";
 import { InferenceState } from "./InferencePanel";
+
+const MD_REHYPE_PLUGINS = [rehypeCodeHighlight];
 
 /** Persisted user prefs for the completion panel layout. Kept narrow:
  *  the markdown toggle + split percentage are the only things worth
@@ -378,7 +381,8 @@ export function InferenceCompletionPanel({ state, text, setText }: Props) {
               {text ? (
                 <ReactMarkdown
                   remarkPlugins={[remarkGfm, ...remarkMathPlugins]}
-                  components={mathComponents}
+                  rehypePlugins={MD_REHYPE_PLUGINS}
+                  components={defaultMarkdownComponents}
                 >
                   {text}
                 </ReactMarkdown>
