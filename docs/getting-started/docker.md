@@ -282,7 +282,7 @@ the command line wins over it.
 ```
 
 Build the runtime image (`Dockerfile.runtime`). Source comes from
-git (default `dev` branch); the SPA is built inside the image, so
+git (default `main` branch); the SPA is built inside the image, so
 nothing has to be present on the host beyond the `Dockerfile.runtime`
 itself. The result is generic and immutable — distribute identical
 copies to N nodes.
@@ -298,7 +298,7 @@ copies to N nodes.
 | Var | Default | Effect |
 | - | - | - |
 | `FORGATHER_GIT_URL` | `https://github.com/jdinalt/forgather.git` | Repo to clone. Override to build from a fork. |
-| `FORGATHER_GIT_REF` | `dev` | Branch / tag / SHA to check out. Pin to a release tag (e.g. `v1.0.0`) for reproducible distribution. |
+| `FORGATHER_GIT_REF` | `main` | Branch / tag / SHA to check out. Pin to a release tag (e.g. `v1.0.0`) for reproducible distribution. |
 | `FORGATHER_SOURCE_DIR` | _unset_ | Air-gap mode: instead of `git clone`, copy the source from this path inside the build context. Threaded through only when invoking `docker build` directly (`./fgd` does not pass it). |
 
 **Flags / passthrough**
@@ -312,7 +312,7 @@ copies to N nodes.
 **Examples**
 
 ```bash
-./fgd --runtime build                                         # default tag, dev branch
+./fgd --runtime build                                         # default tag, main branch
 ./fgd --runtime build ghcr.io/me/forgather:1.1.0              # custom tag
 FORGATHER_GIT_REF=v1.0.0 ./fgd --runtime build                # pin a release
 FORGATHER_GIT_REF=feature/foo ./fgd --runtime build           # iterate on a branch
@@ -805,8 +805,7 @@ below is a debugging affordance, not the workflow.**
 ### Source tree comes from `git`, not from your local checkout
 
 `Dockerfile.runtime` clones from `FORGATHER_GIT_URL` at the ref
-`FORGATHER_GIT_REF` (default `dev` — moves to `main` once a stable
-release ships with this docker tooling). That keeps the build
+`FORGATHER_GIT_REF` (default `main`). That keeps the build
 reproducible and decoupled from whatever stray state happens to sit
 in the publisher's working directory.
 

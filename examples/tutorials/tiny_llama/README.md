@@ -248,13 +248,41 @@ Results are written under `output_models/v2/evals/` as markdown + JSON.
 
 ## 5. Generate Text
 
-Start the OpenAI-compatible inference server. `-m` points at the model
-directory; `-c` tells it to resume from the latest checkpoint in that
-directory rather than loading the base model weights in place.
+Start the OpenAI-compatible inference server in this shell:
 
 ```bash
-forgather inf server -c -m output_models/v2
+forgather inf server -c -m output_models/v2 --local-only
 ```
+
+What each argument does:
+
+- **`-m output_models/v2`** -- the model directory: the generated model
+  code plus `config.json`. Pass `-m` more than once (`-m a=./m1 -m b=./m2`)
+  to serve several models from one server; requests pick one by the
+  OpenAI `model` field.
+- **`-c`** (`--from-checkpoint`) -- load the weights from the newest
+  training checkpoint under `output_models/v2/checkpoints/` instead of
+  calling `from_pretrained()` on the directory itself. Pass it whenever
+  you serve a model straight out of training: the trainer writes its
+  weights only into `checkpoints/checkpoint-N/`, so without `-c` the
+  server finds no weights in `output_models/v2/` and fails to load.
+  Leave it off for a finalized or exported model (section 6, or after
+  `checkpoint link` below), whose weights sit in the directory itself.
+  `-c PATH` loads one specific checkpoint instead of the newest.
+- **`--local-only`** -- run the server in the foreground, right here,
+  until you press Ctrl-C. Without it, `forgather inf server` submits the
+  server to the `forgather server` scheduler as a background job (like
+  training runs): it needs a running `forgather server`, gets a GPU
+  assigned by the scheduler, and is managed with `forgather job list`,
+  `forgather job logs <id>` and `forgather job stop <id>`. Use the
+  scheduled form for a long-lived server and `--local-only` for a quick
+  interactive session like this one.
+- **`-p PORT`** -- port to listen on (default `8137`). Change it if
+  another inference server already holds 8137, and point the client at
+  the same port with `--url http://localhost:PORT/v1`.
+
+`forgather inf server --help` lists the rest (dtype, attention
+implementation, chat template, `torch.compile`, and so on).
 
 **Alternative: link the checkpoint into the model directory.** Forgather
 stores checkpoints in `output_models/v2/checkpoints/checkpoint-N/`, while

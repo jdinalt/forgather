@@ -38,7 +38,7 @@ ARG TORCH_VARIANT=cuda
 # checkout is baked in, so the image is fully reproducible. Override
 # FORGATHER_GIT_REF to pin a release tag or commit sha.
 ARG FORGATHER_GIT_URL=https://github.com/jdinalt/forgather.git
-ARG FORGATHER_GIT_REF=dev
+ARG FORGATHER_GIT_REF=main
 # Air-gap escape hatch: when FORGATHER_SOURCE_DIR is set to a path
 # *inside the build context*, the source tree is copied from there
 # instead of being cloned from git. Useful for offline / CI builds

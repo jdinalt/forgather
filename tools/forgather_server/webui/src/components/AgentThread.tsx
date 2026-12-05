@@ -7,9 +7,12 @@ import ReactMarkdown from "react-markdown";
 import type { Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { remarkMathPlugins, withMath } from "../markdown-math";
+import { rehypeCodeHighlight, withCodeBlocks } from "../markdown-code";
 
 import { AgentController } from "../useAgent";
 import { AgentActionCard } from "./AgentActionCard";
+
+const MD_REHYPE_PLUGINS = [rehypeCodeHighlight];
 
 interface Props {
   agent: AgentController;
@@ -139,7 +142,7 @@ export function AgentThread({ agent, compact, onOpenFull, onOpenDoc, repoRoot }:
   // fabricated https://host:port/docs/... URL that 404s and loses the
   // conversation on Back.)
   const mdComponents = useMemo<Components>(
-    () => withMath({
+    () => withMath(withCodeBlocks({
       a({ href, children, ...rest }) {
         if (!href) return <a {...rest}>{children}</a>;
         const doc = docAbsPath(href, repoRoot);
@@ -163,7 +166,7 @@ export function AgentThread({ agent, compact, onOpenFull, onOpenDoc, repoRoot }:
           </a>
         );
       },
-    }),
+    })),
     [onOpenDoc, repoRoot],
   );
 
@@ -222,6 +225,7 @@ export function AgentThread({ agent, compact, onOpenFull, onOpenDoc, repoRoot }:
             <div key={it.id} className="agent-msg assistant">
               <ReactMarkdown
                 remarkPlugins={[remarkGfm, ...remarkMathPlugins, remarkDocPaths]}
+                rehypePlugins={MD_REHYPE_PLUGINS}
                 components={mdComponents}
                 urlTransform={(url) => url}
               >

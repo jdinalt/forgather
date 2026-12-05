@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from "react";
 
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { mathComponents, remarkMathPlugins } from "../markdown-math";
+import { remarkMathPlugins } from "../markdown-math";
+import { defaultMarkdownComponents, rehypeCodeHighlight } from "../markdown-code";
 
 import { useDemoMode } from "../demoMode";
 import {
@@ -15,6 +16,8 @@ import {
 } from "../inference-client";
 import { persistGet, persistSet } from "../persist";
 import { InferenceState } from "./InferencePanel";
+
+const MD_REHYPE_PLUGINS = [rehypeCodeHighlight];
 
 interface Props {
   state: InferenceState;
@@ -1242,7 +1245,8 @@ function Message({
             {msg.content ? (
               <ReactMarkdown
                 remarkPlugins={[remarkGfm, ...remarkMathPlugins]}
-                components={mathComponents}
+                rehypePlugins={MD_REHYPE_PLUGINS}
+                  components={defaultMarkdownComponents}
               >
                 {msg.content}
               </ReactMarkdown>

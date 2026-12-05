@@ -98,7 +98,7 @@ shift || true
 if [[ "${1:-}" == "--" ]]; then shift; fi
 
 GIT_URL="${FORGATHER_GIT_URL:-https://github.com/jdinalt/forgather.git}"
-GIT_REF="${FORGATHER_GIT_REF:-dev}"
+GIT_REF="${FORGATHER_GIT_REF:-main}"
 
 # --- TLS bake (optional) ------------------------------------------
 # The runtime image's Dockerfile accepts FORGATHER_TLS_SEED_DIR as a

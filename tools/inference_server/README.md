@@ -111,6 +111,16 @@ transparently.
 
 **Start server**
 
+`forgather inf server` submits the server to the `forgather server`
+scheduler as a background job (manage it with `forgather job list / logs /
+stop`). Append `--local-only` to run it in the foreground of the current
+shell instead (Ctrl-C to stop), or `--local-fallback` to do that only when
+no `forgather server` is reachable. The scheduled path parses the common
+flags itself, with the same spellings as `server.py` (`-m`, `-c [PATH]`,
+`-p`, `-H`, `-T`, `-a`, `-t`, ...); `--local-only` forwards every argument
+to `server.py` unchanged, so it also takes the flags only `server.py`
+knows (e.g. `-d/--device`, `--auth-token`).
+
 ```bash
 # Single model — defaults to bfloat16 on cuda:0
 forgather inf server -m /path/to/model

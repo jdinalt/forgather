@@ -4,6 +4,11 @@ import ReactMarkdown from "react-markdown";
 import type { Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { remarkMathPlugins, withMath } from "../markdown-math";
+import {
+  rehypeCodeHighlight,
+  useLatestCallback,
+  withCodeBlocks,
+} from "../markdown-code";
 import rehypeSlug from "rehype-slug";
 
 import { api, DocsSearchHit, DocsSearchMode, IpynbCell } from "../api";
@@ -589,9 +594,23 @@ interface MarkdownProps {
   onEdit: (path: string) => void;
 }
 
-function DocMarkdown({ source, docDir, docPath, onNavigate, onEdit }: MarkdownProps) {
+const DOC_REMARK_PLUGINS = [remarkGfm, ...remarkMathPlugins];
+const DOC_REHYPE_PLUGINS = [rehypeSlug, rehypeCodeHighlight];
+
+function DocMarkdown({
+  source,
+  docDir,
+  docPath,
+  onNavigate: onNavigateProp,
+  onEdit: onEditProp,
+}: MarkdownProps) {
+  // Stable wrappers: a change in ``components`` identity remounts every
+  // link and code block and drops the user's text selection, and the
+  // host passes fresh closures on unrelated re-renders.
+  const onNavigate = useLatestCallback(onNavigateProp)!;
+  const onEdit = useLatestCallback(onEditProp)!;
   const components = useMemo<Components>(
-    () => withMath({
+    () => withMath(withCodeBlocks({
       img({ src, alt, ...rest }) {
         if (!src) return null;
         if (isExternalUrl(src)) {
@@ -712,14 +731,14 @@ function DocMarkdown({ source, docDir, docPath, onNavigate, onEdit }: MarkdownPr
           </a>
         );
       },
-    }),
+    })),
     [docDir, docPath, onNavigate, onEdit],
   );
 
   return (
     <ReactMarkdown
-      remarkPlugins={[remarkGfm, ...remarkMathPlugins]}
-      rehypePlugins={[rehypeSlug]}
+      remarkPlugins={DOC_REMARK_PLUGINS}
+      rehypePlugins={DOC_REHYPE_PLUGINS}
       components={components}
     >
       {source}

@@ -12,6 +12,7 @@ import pytest
 
 from forgather.cli import inference as inf
 from forgather.cli import server_client
+from forgather.cli.main import parse_args
 
 
 def test_pop_flag():
@@ -125,3 +126,85 @@ def test_unreachable_with_fallback_foregrounds(monkeypatch):
     # forgather-only flags stripped before forwarding to the server script
     assert "--priority" not in captured["args"]
     assert captured["args"] == ["-m", "/model", "--port", "8137"]
+
+
+def _enqueue(monkeypatch, remainder):
+    fake = _FakeClient(up=True)
+    monkeypatch.setattr(server_client, "ServerClient", lambda server=None: fake)
+    assert inf.server_cmd(_args(remainder)) == 0
+    return fake.enqueued["job_params"]
+
+
+def test_bare_c_loads_latest_checkpoint(monkeypatch):
+    # `-c` is the foreground server's spelling; the scheduled path must
+    # accept it too, so a command line works with and without --local-only.
+    params = _enqueue(monkeypatch, ["-c", "-m", "/model"])
+    assert params["from_checkpoint"] is True
+    assert "checkpoint_path" not in params
+
+
+def test_c_with_path_selects_checkpoint(monkeypatch):
+    params = _enqueue(monkeypatch, ["-m", "/model", "-c", "/model/checkpoint-100"])
+    assert params["from_checkpoint"] is True
+    assert params["checkpoint_path"] == "/model/checkpoint-100"
+
+
+def test_long_from_checkpoint_still_works(monkeypatch):
+    params = _enqueue(monkeypatch, ["-m", "/model", "--from-checkpoint"])
+    assert params["from_checkpoint"] is True
+
+
+def test_checkpoint_path_implies_from_checkpoint(monkeypatch):
+    params = _enqueue(monkeypatch, ["-m", "/model", "--checkpoint-path", "/ck"])
+    assert params["from_checkpoint"] is True
+    assert params["checkpoint_path"] == "/ck"
+
+
+def test_no_c_loads_finalized_model(monkeypatch):
+    params = _enqueue(monkeypatch, ["-m", "/model"])
+    assert params["from_checkpoint"] is False
+
+
+def test_short_options_match_foreground_server(monkeypatch):
+    params = _enqueue(
+        monkeypatch,
+        ["-m", "/model", "-H", "0.0.0.0", "-T", "float32", "-a", "sdpa", "-t", "tpl"],
+    )
+    assert params["host"] == "0.0.0.0"
+    assert params["dtype"] == "float32"
+    assert params["attn_implementation"] == "sdpa"
+    assert params["chat_template"] == "tpl"
+
+
+def test_local_only_forwards_c(monkeypatch):
+    captured = {}
+    monkeypatch.setattr(inf, "_run_server_foreground", _fg_capture(captured))
+    assert inf.server_cmd(_args(["-c", "-m", "/model", "--local-only"])) == 0
+    assert captured["args"] == ["-c", "-m", "/model"]
+
+
+# ---------------------------------------------------------------------------
+# Top-level forwarding: the inference scripts' -p/-t/-i must reach them,
+# not the global -p/--project-dir, -t/--config-template, -i/--interactive.
+# ---------------------------------------------------------------------------
+
+
+def test_main_forwards_port_not_project_dir():
+    a = parse_args(["inf", "server", "-c", "-m", "out/v2", "-p", "8199", "--local-only"])
+    assert a.subcommand == "server"
+    assert a.remainder == ["-c", "-m", "out/v2", "-p", "8199", "--local-only"]
+    assert a.project_dir == "."
+
+
+def test_main_forwards_client_t_and_i():
+    a = parse_args(["inf", "client", "-t", "tpl.jinja", "-i"])
+    assert a.subcommand == "client"
+    assert a.remainder == ["-t", "tpl.jinja", "-i"]
+    assert a.config_template is None
+    assert a.interactive is False
+
+
+def test_main_global_project_dir_before_inf_still_applies():
+    a = parse_args(["-p", "/proj", "inf", "server", "-m", "m", "-p", "8199"])
+    assert a.project_dir == "/proj"
+    assert a.remainder == ["-m", "m", "-p", "8199"]

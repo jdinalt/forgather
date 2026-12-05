@@ -777,7 +777,7 @@ What it does:
 
 1. Builds the runtime image locally (`Dockerfile.runtime` with
    `FORGATHER_SOURCE_DIR=.` so it tests your working tree, not
-   whatever's on `dev`).
+   a git clone of `FORGATHER_GIT_REF`).
 2. Saves the image to a shared-FS tarball (default
    `/mnt/rust/aiassets/.tmp/forgather_smoke.tar`) and `docker load`s
    it on the remote via ssh.
