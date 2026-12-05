@@ -400,6 +400,22 @@ HF Llama weights, not Forgather's dynamic-code format.
 > `--reverse`. Passing both `--reverse` and `--model-type llama`
 > explicitly is the reliable path until that's fixed.
 
+Continuing with example above, here's a simple demonstration of how to
+use the model for generation, using the HF interface. You can try this
+using `ipython` from the command line.
+
+```python
+from transformers import AutoModelForCausalLM, AutoTokenizer
+model = AutoModelForCausalLM.from_pretrained("/tmp/tiny_llama_hf")
+tokenizer = AutoTokenizer.from_pretrained("/tmp/tiny_llama_hf")
+
+input_ids = tokenizer("Once upon a time", return_tensors="pt").input_ids
+print(input_ids)
+output = model.generate(input_ids, max_new_tokens=64)
+print(output)
+print(tokenizer.decode(output))
+```
+
 ---
 
 At this point you've trained, monitored, controlled, evaluated, served,
